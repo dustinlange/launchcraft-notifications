@@ -81,9 +81,18 @@ export interface LL2Astronaut {
 export interface LL2Client {
   getUpcomingLaunches(limit?: number): Promise<LL2Launch[]>
   getLaunch(id: string): Promise<LL2Launch | null>
+  getLaunchesByIds(ids: string[]): Promise<LL2Launch[]>
   getUpcomingEvents(limit?: number): Promise<LL2Event[]>
   getAstronauts(limit?: number): Promise<LL2Astronaut[]>
 }
+
+// LL2's list endpoint doesn't support id__in/ids, but the plain `id` filter
+// quietly accepts a comma-separated list (undocumented, verified against the
+// live API) — one request in, one page of matches out, in whatever order LL2
+// returns them (not necessarily the order requested).
+// Chunked defensively so a very long subscribed-launch backlog can't produce
+// an unreasonably long query string.
+const ID_BATCH_SIZE = 50
 
 export function createLL2Client(apiKey: string): LL2Client {
   const headers = {
@@ -111,6 +120,22 @@ export function createLL2Client(apiKey: string): LL2Client {
       if (res.status === 404) return null
       if (!res.ok) throw new Error(`LL2 launch fetch failed: ${res.status}`)
       return res.json<LL2Launch>()
+    },
+
+    async getLaunchesByIds(ids: string[]): Promise<LL2Launch[]> {
+      if (ids.length === 0) return []
+      const results: LL2Launch[] = []
+      for (let i = 0; i < ids.length; i += ID_BATCH_SIZE) {
+        const batch = ids.slice(i, i + ID_BATCH_SIZE)
+        const url = `${LL2_BASE}/launches/?id=${batch.join(',')}&mode=detailed&limit=${batch.length}`
+        console.log(`LL2 GET ${url}`)
+        const res = await fetch(url, { headers })
+        console.log(`LL2 launches-by-ids response: ${res.status}`)
+        if (!res.ok) throw new Error(`LL2 launches-by-ids fetch failed: ${res.status}`)
+        const data = await res.json<{ results: LL2Launch[] }>()
+        results.push(...data.results)
+      }
+      return results
     },
 
     async getUpcomingEvents(limit = 100): Promise<LL2Event[]> {

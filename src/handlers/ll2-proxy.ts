@@ -1,5 +1,14 @@
 import { Context } from 'hono'
 import { Env } from '../index'
+import { getLaunch } from '../db/queries'
+
+// UUID pattern — used to detect single-launch detail requests
+const LAUNCH_DETAIL_RE = /^\/launches\/([0-9a-f-]{36})\//i
+
+// Matches LL2's own timestamp format (no fractional seconds).
+function toLL2ISOString(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+}
 
 const LL2_UPSTREAMS: Record<string, string> = {
   '2.2.0': 'https://ll.thespacedevs.com/2.2.0',
@@ -60,10 +69,15 @@ export async function handleLL2Proxy(c: Context<{ Bindings: Env }>) {
   const cacheKey = `ll2_proxy:${clientVersion ?? 'legacy'}:${ll2Path}${queryString}`
   const ttl = ttlForPath(ll2Path)
 
+  // Detect single-launch detail requests so we can augment with D1 extras
+  const launchDetailMatch = ll2Path.match(LAUNCH_DETAIL_RE)
+  const launchId = launchDetailMatch?.[1] ?? null
+
   // Check cache
   const cached = await c.env.KV.get(cacheKey, 'text')
   if (cached !== null) {
-    return new Response(cached, {
+    const responseBody = launchId ? await augmentWithExtras(cached, launchId, c.env.DB) : cached
+    return new Response(responseBody, {
       headers: {
         'Content-Type': 'application/json',
         'X-Cache': 'HIT',
@@ -88,16 +102,34 @@ export async function handleLL2Proxy(c: Context<{ Bindings: Env }>) {
 
   const body = await response.text()
 
-  // Store in KV — fire and forget so we don't block the response
+  // Store the raw LL2 body in KV (without extras so cache stays clean)
   c.executionCtx.waitUntil(
     c.env.KV.put(cacheKey, body, { expirationTtl: ttl })
   )
 
-  return new Response(body, {
+  const responseBody = launchId ? await augmentWithExtras(body, launchId, c.env.DB) : body
+  return new Response(responseBody, {
     headers: {
       'Content-Type': 'application/json',
       'X-Cache': 'MISS',
       'Cache-Control': `public, max-age=${ttl}`,
     },
   })
+}
+
+async function augmentWithExtras(ll2Body: string, launchId: string, db: D1Database): Promise<string> {
+  try {
+    const launch = await getLaunch(db, launchId)
+    const netChange = (launch?.previous_t0 != null && launch?.net_changed_at != null)
+      ? {
+          previousNet: toLL2ISOString(launch.previous_t0),
+          changedAt: toLL2ISOString(launch.net_changed_at),
+        }
+      : null
+    const parsed = JSON.parse(ll2Body)
+    parsed._netChange = netChange
+    return JSON.stringify(parsed)
+  } catch {
+    return ll2Body
+  }
 }

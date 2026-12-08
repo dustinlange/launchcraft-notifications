@@ -30,7 +30,27 @@ export async function pollLL2(env: Env) {
     // naturally by the bulk poll as they enter the 30-day window.
     (r.has_direct_sub === 1 || r.t0 === null || r.t0 <= thirtyDaysOut)
   )
-  await Promise.allSettled(missed.map(r => syncLaunchById(env, r.launch_id)))
+  if (missed.length > 0) {
+    const missedIds = missed.map(r => r.launch_id)
+    // One (or a few, chunked) request instead of one GET per missed launch —
+    // see LL2Client.getLaunchesByIds for why this beats individual getLaunch() calls.
+    const [missedPrevMap, missedLaunches] = await Promise.all([
+      getLaunchesMap(env.DB, missedIds),
+      client.getLaunchesByIds(missedIds).catch(err => {
+        console.error('pollLL2: getLaunchesByIds failed for missed launches:', err)
+        return [] as (typeof launches)
+      }),
+    ])
+    const foundIds = new Set(missedLaunches.map(l => l.id))
+    for (const id of missedIds) {
+      if (!foundIds.has(id)) console.warn(`pollLL2: missed launch ${id} not found in LL2 batch response`)
+    }
+    for (let i = 0; i < missedLaunches.length; i += 10) {
+      await Promise.allSettled(
+        missedLaunches.slice(i, i + 10).map(ll2 => syncLaunch(env, ll2, missedPrevMap.get(ll2.id) ?? null))
+      )
+    }
+  }
 }
 
 // Runs every minute. Re-syncs subscribed launches in two windows:
@@ -236,6 +256,10 @@ async function syncLaunch(env: Env, ll2: {
   const apnsConfig = getApnsConfig(env)
   const { results: subs } = await getSubscriptionsForLaunch(env.DB, ll2.id)
 
+  // Determine whether this is a same-day delay so we can surface friendlier copy.
+  const delaySeconds = (prev?.t0 != null && t0 != null) ? t0 - prev.t0 : 0
+  const isDelayedToday = delaySeconds > 60 && prev?.t0 != null && isToday(prev.t0)
+
   await Promise.allSettled(subs.map(async (sub) => {
     if (sub.activity_token) {
       const activityResult = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token, {
@@ -258,8 +282,14 @@ async function syncLaunch(env: Env, ll2: {
           ? `${ll2.name}: ${statusLabel(ll2StatusId)}`
           : webcastJustWentLive
             ? 'Webcast is Live!'
-            : `${ll2.name}: Schedule Updated`,
-        alertBody: t0Changed && t0 ? `New window: ${new Date(t0 * 1000).toUTCString()}` : undefined,
+            : isDelayedToday
+              ? `${ll2.name}: Delayed`
+              : `${ll2.name}: Schedule Updated`,
+        alertBody: t0Changed && t0
+          ? isDelayedToday
+            ? `Delayed by ${formatDelay(delaySeconds)} · New window: ${new Date(t0 * 1000).toUTCString()}`
+            : `New window: ${new Date(t0 * 1000).toUTCString()}`
+          : undefined,
         dismissalDate: isTerminal ? Math.floor(Date.now() / 1000) + 60 * 30 : undefined,
       })
       await logNotification(env.DB, isTerminal ? 'live_activity_end' : 'live_activity_update', sub.user_id, activityResult.ok)
@@ -294,9 +324,13 @@ async function syncLaunch(env: Env, ll2: {
       })
       await logNotification(env.DB, 'status_change', sub.user_id, result.ok)
     } else if (t0Changed && t0 && wantsNetChange) {
+      const title = isDelayedToday ? 'Launch Delayed' : 'Launch Rescheduled'
+      const body = isDelayedToday
+        ? `Delayed by ${formatDelay(delaySeconds)} · ${new Date(t0 * 1000).toUTCString()}`
+        : new Date(t0 * 1000).toUTCString()
       const result = await pushAlertNotification(env.KV, apnsConfig, sub.device_token, {
-        title: 'Launch Rescheduled',
-        body: new Date(t0 * 1000).toUTCString(),
+        title,
+        body,
         launchId: ll2.id,
         type: 'schedule_change',
         t0,
@@ -327,6 +361,23 @@ function statusLabel(id: number): string {
     [LL2_STATUS.PAYLOAD_DEPLOYED]: 'Payload Deployed',
   }
   return m[id] ?? `Status ${id}`
+}
+
+function isToday(unixSeconds: number): boolean {
+  const now = new Date()
+  const d = new Date(unixSeconds * 1000)
+  return d.getUTCFullYear() === now.getUTCFullYear()
+    && d.getUTCMonth() === now.getUTCMonth()
+    && d.getUTCDate() === now.getUTCDate()
+}
+
+function formatDelay(seconds: number): string {
+  const totalMinutes = Math.round(Math.abs(seconds) / 60)
+  if (totalMinutes < 60) return `${totalMinutes} minute${totalMinutes !== 1 ? 's' : ''}`
+  const hours = Math.floor(totalMinutes / 60)
+  const minutes = totalMinutes % 60
+  if (minutes === 0) return `${hours} hour${hours !== 1 ? 's' : ''}`
+  return `${hours}h ${minutes}m`
 }
 
 function statusBody(id: number, name: string, rocket: string): string {
