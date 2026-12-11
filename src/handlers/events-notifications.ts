@@ -9,7 +9,7 @@ import {
   logNotification,
   EventWindowLabel,
 } from '../db/queries'
-import { pushAlertNotification, ApnsConfig } from '../apns'
+import { pushAlertNotification, ApnsConfig, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
 
 export async function dispatchEventNotifications(env: Env): Promise<void> {
@@ -105,7 +105,7 @@ export async function dispatchEventNotifications(env: Env): Promise<void> {
 
       await Promise.allSettled(
         users.map(async u => {
-          const result = await pushAlertNotification(env.KV, apnsConfig, u.device_token, {
+          const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, u.apns_env), u.device_token, {
             title,
             body,
             launchId: '',

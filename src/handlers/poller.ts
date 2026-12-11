@@ -1,4 +1,5 @@
 import { Env } from '../index'
+import { withApnsEnv } from '../apns'
 import { getActiveNoTimelineLaunches, getSubscriptionsForLaunch, logNotification } from '../db/queries'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 import { getApnsConfig } from './webhook'
@@ -22,7 +23,7 @@ export async function pollNoTimelineLaunches(env: Env) {
     if (!launch.t0 || launch.t0 - now > 24 * 60 * 60) return
 
     await Promise.allSettled(activeSubs.map(async sub => {
-      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token!, {
+      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token!, {
         event: 'update',
         contentState: {
           netDate: launch.t0,

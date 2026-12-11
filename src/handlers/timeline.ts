@@ -1,4 +1,5 @@
 import { Env } from '../index'
+import { withApnsEnv } from '../apns'
 import { getDueTimelineEvents, getDueTransitionEvents, getSubscriptionsForLaunch, markEventSent, markTransitionSent, logNotification } from '../db/queries'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 import { getApnsConfig } from './webhook'
@@ -30,7 +31,7 @@ export async function dispatchTimelineEvents(env: Env) {
       const currentEventDate = event.fire_at ?? null
 
       await Promise.allSettled(activeSubs.map(async sub => {
-        const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token!, {
+        const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token!, {
           event: 'update',
           contentState: {
             netDate: event.t0,
@@ -64,7 +65,7 @@ export async function dispatchTimelineEvents(env: Env) {
     const activeSubs = subs.filter(s => s.activity_token)
 
     await Promise.allSettled(activeSubs.map(async sub => {
-      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token!, {
+      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token!, {
         event: 'update',
         contentState: {
           netDate: transition.t0,

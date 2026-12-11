@@ -7,7 +7,7 @@ import {
   clearDeviceToken,
   logNotification,
 } from '../db/queries'
-import { pushAlertNotification } from '../apns'
+import { pushAlertNotification, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
 
 export async function pollAstronauts(env: Env): Promise<void> {
@@ -76,7 +76,7 @@ export async function pollAstronauts(env: Env): Promise<void> {
 
         await Promise.allSettled(
           users.map(async u => {
-            const result = await pushAlertNotification(env.KV, apnsConfig, u.device_token, {
+            const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, u.apns_env), u.device_token, {
               title,
               body,
               launchId: '',

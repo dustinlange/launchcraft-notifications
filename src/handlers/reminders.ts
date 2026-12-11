@@ -1,6 +1,6 @@
 import { Env } from '../index'
 import { getAllDueReminders, markReminderSent, clearDeviceToken, logNotification } from '../db/queries'
-import { pushAlertNotification } from '../apns'
+import { pushAlertNotification, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
 
 const WINDOW_COPY: Record<'24h' | '1h' | '10m', { title: string; body: (name: string) => string }> = {
@@ -21,7 +21,7 @@ export async function dispatchReminders(env: Env) {
 
   await Promise.allSettled(subs.map(async (sub) => {
     const copy = WINDOW_COPY[sub.window_label]
-    const result = await pushAlertNotification(env.KV, apnsConfig, sub.device_token, {
+    const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
       title: copy.title,
       body: copy.body(sub.launch_name),
       launchId: sub.launch_id,

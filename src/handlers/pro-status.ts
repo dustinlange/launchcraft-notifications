@@ -1,5 +1,6 @@
 import { Context } from 'hono'
 import { Env } from '../index'
+import { withApnsEnv } from '../apns'
 import {
   setProActiveForDevice,
   setProActiveByTransactionId,
@@ -54,7 +55,7 @@ export async function endActiveLiveActivities(env: Env, userId: string) {
   const now = Math.floor(Date.now() / 1000)
 
   await Promise.allSettled(subs.map(async sub => {
-    const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token, {
+    const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token, {
       event: 'end',
       contentState: {
         netDate: sub.t0,

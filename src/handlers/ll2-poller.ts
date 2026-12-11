@@ -1,7 +1,7 @@
 import { Env } from '../index'
 import { getLaunch, getLaunchesMap, upsertLaunch, recordNetChange, upsertTimelineEvents, recalculateTimelineFireAt, getSubscriptionsForLaunch, markSuccessAt, getSubscribedLaunchIds, getLaunchesNearT0Combined, fanOutProviderSubscriptions, fanOutLocationSubscriptions, fanOutAllUpcomingSubscriptions, backfillAttributesJson, resetReminderFlags, markWebcastNotified, logNotification, TERMINAL_IDS, CONFIRMED_GO_IDS, LL2_STATUS, Launch } from '../db/queries'
 import { createLL2Client, mapT0, parseRelativeTime } from '../ll2'
-import { pushAlertNotification } from '../apns'
+import { pushAlertNotification, withApnsEnv } from '../apns'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 import { getApnsConfig } from './webhook'
 
@@ -262,7 +262,7 @@ async function syncLaunch(env: Env, ll2: {
 
   await Promise.allSettled(subs.map(async (sub) => {
     if (sub.activity_token) {
-      const activityResult = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token, {
+      const activityResult = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token, {
         event: isTerminal ? 'end' : 'update',
         contentState: {
           netDate: t0,
@@ -303,7 +303,7 @@ async function syncLaunch(env: Env, ll2: {
     const launchImageUrl = sub.image_url ?? sub.rocket_image_url ?? undefined
 
     if (webcastJustWentLive && wantsWebcast && !sub.webcast_notified) {
-      const result = await pushAlertNotification(env.KV, apnsConfig, sub.device_token, {
+      const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title: 'Webcast is Live!',
         body: `The webcast for ${ll2.name} is live!`,
         launchId: ll2.id,
@@ -313,7 +313,7 @@ async function syncLaunch(env: Env, ll2: {
       await logNotification(env.DB, 'status_change', sub.user_id, result.ok)
       await markWebcastNotified(env.DB, sub.id)
     } else if (statusChanged && (isTerminal ? wantsTerminal : wantsStatusChange)) {
-      const result = await pushAlertNotification(env.KV, apnsConfig, sub.device_token, {
+      const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title: isTerminal ? terminalTitle(ll2StatusId) : 'Status Changed',
         body: isTerminal
           ? statusBody(ll2StatusId, ll2.name, ll2.rocket.configuration.name)
@@ -328,7 +328,7 @@ async function syncLaunch(env: Env, ll2: {
       const body = isDelayedToday
         ? `Delayed by ${formatDelay(delaySeconds)} · ${new Date(t0 * 1000).toUTCString()}`
         : new Date(t0 * 1000).toUTCString()
-      const result = await pushAlertNotification(env.KV, apnsConfig, sub.device_token, {
+      const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title,
         body,
         launchId: ll2.id,

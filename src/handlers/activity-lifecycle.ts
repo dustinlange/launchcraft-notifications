@@ -1,4 +1,5 @@
 import { Env } from '../index'
+import { withApnsEnv } from '../apns'
 import { getSubscriptionsNeedingStart, getLaunchesNeedingEnd, markEndDispatched, getSubscriptionsForLaunch, clearPushToStartToken, logNotification } from '../db/queries'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 import { getApnsConfig } from './webhook'
@@ -29,7 +30,8 @@ export async function dispatchActivityStarts(env: Env) {
         statusId: sub.ll2_status_id,
         isWebcastLive: false,
       },
-      sub.launch_name
+      sub.launch_name,
+      sub.apns_env
     )
   ))
 }
@@ -99,7 +101,7 @@ export async function dispatchActivityEnds(env: Env) {
     const activeSubs = subs.filter(s => s.activity_token)
 
     await Promise.allSettled(activeSubs.map(async sub => {
-      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, apnsConfig, sub.id, sub.activity_token!, {
+      const result = await pushLiveActivityUpdateAndClearOnFailure(env.DB, env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token!, {
         event: 'end',
         contentState: {
           netDate: launch.t0,

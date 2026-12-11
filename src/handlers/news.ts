@@ -10,7 +10,7 @@ import {
   clearDeviceToken,
   logNotification,
 } from '../db/queries'
-import { pushAlertNotification, ApnsConfig } from '../apns'
+import { pushAlertNotification, ApnsConfig, withApnsEnv } from '../apns'
 
 function getApnsConfig(env: Env): ApnsConfig {
   return {
@@ -73,7 +73,7 @@ export async function dispatchNewsNotifications(env: Env): Promise<void> {
 
     await Promise.allSettled(
       users.map(async u => {
-        const result = await pushAlertNotification(env.KV, apnsConfig, u.device_token, {
+        const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, u.apns_env), u.device_token, {
           title: article.news_site,
           body: article.authors?.length
             ? `${article.title} | ${article.authors[0].name}`

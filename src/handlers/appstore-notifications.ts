@@ -2,7 +2,7 @@ import { Context } from 'hono'
 import { Env } from '../index'
 import { setProActiveByTransactionId, getUserIdsByTransactionId, getDeviceTokensByTransactionId, logNotification } from '../db/queries'
 import { endActiveLiveActivities } from './pro-status'
-import { pushSilentProStatusChange, pushAlertNotification } from '../apns'
+import { pushSilentProStatusChange, pushAlertNotification, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
 
 // Notification types that mean the subscription is no longer active.
@@ -101,7 +101,7 @@ export async function handleAppStoreNotification(c: Context<{ Bindings: Env }>) 
     // Silent push first (fast, fires immediately)
     await Promise.allSettled(
       devices.map(async d => {
-        const result = await pushSilentProStatusChange(c.env.KV, apnsConfig, d.device_token)
+        const result = await pushSilentProStatusChange(c.env.KV, withApnsEnv(apnsConfig, d.apns_env), d.device_token)
         await logNotification(c.env.DB, 'pro_status_refresh', d.user_id, result.ok)
       })
     )
@@ -114,7 +114,7 @@ export async function handleAppStoreNotification(c: Context<{ Bindings: Env }>) 
       // refreshes state for a running app, it has no visible alert on its own.
       await Promise.allSettled(
         devices.map(async d => {
-          const result = await pushAlertNotification(c.env.KV, apnsConfig, d.device_token, {
+          const result = await pushAlertNotification(c.env.KV, withApnsEnv(apnsConfig, d.apns_env), d.device_token, {
             title: 'Pro Access Expired',
             body: 'Your Launchcraft Pro subscription has ended. Renew anytime to get your Pro features back.',
             launchId: '',

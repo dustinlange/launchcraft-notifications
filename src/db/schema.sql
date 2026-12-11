@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS user_devices (
   push_to_start_token     TEXT,
   updated_at              INTEGER NOT NULL DEFAULT (unixepoch()),
   pro_active              INTEGER NOT NULL DEFAULT 0,
-  original_transaction_id TEXT
+  original_transaction_id TEXT,
+  apns_env                TEXT      -- 'sandbox' | 'production' | NULL (= worker APNS_ENV default)
 );
 
 -- Provider-level subscriptions (auto-fan-out to per-launch on new launches)

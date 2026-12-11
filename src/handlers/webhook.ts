@@ -1,7 +1,7 @@
 import { Context } from 'hono'
 import { Env } from '../index'
 import { getLaunch, upsertLaunch, upsertTimelineEvents, getSubscriptionsForLaunch, markSuccessAt, TERMINAL_IDS, LL2_STATUS, clearDeviceToken } from '../db/queries'
-import { pushAlertNotification } from '../apns'
+import { pushAlertNotification, withApnsEnv } from '../apns'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 
 // POST /webhook
@@ -61,7 +61,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
 
   await Promise.allSettled(subs.map(async (sub) => {
     if (sub.activity_token) {
-      await pushLiveActivityUpdateAndClearOnFailure(c.env.DB, c.env.KV, apnsConfig, sub.id, sub.activity_token, {
+      await pushLiveActivityUpdateAndClearOnFailure(c.env.DB, c.env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.id, sub.activity_token, {
         event: isTerminal ? 'end' : 'update',
         contentState: {
           netDate: body.t0,
@@ -95,7 +95,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
     }
 
     if (statusChanged && (isTerminal ? wantsTerminal : wantsStatusChange)) {
-      const result = await pushAlertNotification(c.env.KV, apnsConfig, sub.device_token, {
+      const result = await pushAlertNotification(c.env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title: isTerminal ? terminalTitle(body.ll2StatusId) : 'Status Changed',
         body: isTerminal
           ? statusBody(body.ll2StatusId, body.name, body.rocket)
@@ -106,7 +106,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
       })
       await handleStaleToken(result)
     } else if (t0Changed && body.t0 && wantsNetChange) {
-      const result = await pushAlertNotification(c.env.KV, apnsConfig, sub.device_token, {
+      const result = await pushAlertNotification(c.env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title: 'Schedule Changed',
         body: new Date(body.t0 * 1000).toUTCString(),
         launchId: body.id,

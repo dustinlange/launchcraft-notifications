@@ -4,6 +4,19 @@ const JWT_TTL_S = 40 * 60  // refresh before Apple's 60-min expiry
 
 export type ApnsEnv = 'production' | 'sandbox'
 
+/**
+ * Returns `config` targeting the device's own APNs environment. Xcode-installed builds
+ * register sandbox tokens while TestFlight/App Store builds register production ones, and
+ * Apple rejects a token sent to the wrong gateway (BadDeviceToken). `deviceEnv` is the
+ * value stored in user_devices.apns_env; NULL/unknown (older app versions) falls back to
+ * the worker-wide APNS_ENV default carried by `config`, preserving prior behaviour.
+ */
+export function withApnsEnv<T extends { env: ApnsEnv }>(config: T, deviceEnv?: string | null): T {
+  return (deviceEnv === 'sandbox' || deviceEnv === 'production') && deviceEnv !== config.env
+    ? { ...config, env: deviceEnv }
+    : config
+}
+
 export interface ApnsConfig {
   privateKeyPem: string
   keyId: string

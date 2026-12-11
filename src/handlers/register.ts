@@ -2,11 +2,21 @@ import { Context } from 'hono'
 import { Env } from '../index'
 import { getLaunch, upsertLaunch, upsertSubscription, upsertUserDevice, updatePushToStartTokenForUser, updateActivityToken, upsertTimelineEvents, getActiveSubscriptionsForUser, deleteSubscription, getProviderSubscriptionsForUser, upsertProviderSubscription, deleteProviderSubscription, getLocationSubscriptionsForUser, upsertLocationSubscription, deleteLocationSubscription, upsertLaunchesFeedSubscription, upsertEventsFeedSubscription, upsertNewsFeedSubscription, upsertAstronautsFeedSubscription, deleteFeedSubscription, insertLaunchOptOut, deleteLaunchOptOut, clearPushToStartToken, clearOptOutsForFeedSubscription, getUserPreferences, fanOutExistingLaunchesToFeedSubscription, logNotification, CONFIRMED_GO_IDS } from '../db/queries'
 import { syncLaunchById } from './ll2-poller'
-import { pushLiveActivityStart } from '../apns'
-import { pushLiveActivityUpdate } from '../apns'
+import { pushLiveActivityStart, pushLiveActivityUpdate, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
 
 const DEFAULT_START_WINDOW_S = 60 * 60  // fallback: send push-to-start if T-0 is within 1 hour
+
+/** Validates the client-reported APNs environment. Anything else (including absent) -> null,
+ *  which leaves any stored value untouched and falls back to the worker default. */
+function parseApnsEnv(v: unknown): 'sandbox' | 'production' | null {
+  return v === 'sandbox' || v === 'production' ? v : null
+}
+
+async function getStoredApnsEnv(db: D1Database, userId: string): Promise<string | null> {
+  const row = await db.prepare('SELECT apns_env FROM user_devices WHERE user_id = ?').bind(userId).first<{ apns_env: string | null }>()
+  return row?.apns_env ?? null
+}
 
 // POST /register
 // Called when user subscribes to a launch in the app
@@ -16,6 +26,7 @@ export async function handleRegister(c: Context<{ Bindings: Env }>) {
     deviceToken: string
     pushToStartToken?: string
     attributesJson?: string
+    apnsEnv?: string   // 'sandbox' | 'production'; absent from older app versions
     launch: {
       id: string
       name: string
@@ -28,6 +39,7 @@ export async function handleRegister(c: Context<{ Bindings: Env }>) {
   }>()
 
   const { userId, deviceToken, pushToStartToken, attributesJson, launch } = body
+  const apnsEnv = parseApnsEnv(body.apnsEnv)
   if (!userId || !deviceToken || !launch?.id) {
     return c.json({ error: 'missing required fields' }, 400)
   }
@@ -86,7 +98,7 @@ export async function handleRegister(c: Context<{ Bindings: Env }>) {
     await c.env.DB.batch(statements)
   }
 
-  await upsertUserDevice(c.env.DB, userId, deviceToken, pushToStartToken ?? null)
+  await upsertUserDevice(c.env.DB, userId, deviceToken, pushToStartToken ?? null, apnsEnv)
 
   await upsertSubscription(c.env.DB, {
     launch_id: launch.id,
@@ -118,7 +130,7 @@ export async function handleRegister(c: Context<{ Bindings: Env }>) {
           nextEventDate: null,
           statusId: launch.ll2StatusId,
           isWebcastLive: false,
-        }, launch.name)
+        }, launch.name, apnsEnv ?? (await getStoredApnsEnv(c.env.DB, userId)))
       }
     })())
   }
@@ -159,7 +171,7 @@ export async function handleActivityToken(c: Context<{ Bindings: Env }>) {
         ORDER BY fire_at ASC LIMIT 1
       `).bind(launchId, now).first<{ label: string; fire_at: number }>()
 
-      const apnsConfig = getApnsConfig(c.env)
+      const apnsConfig = withApnsEnv(getApnsConfig(c.env), await getStoredApnsEnv(c.env.DB, userId))
       const result = await pushLiveActivityUpdate(c.env.KV, apnsConfig, activityToken, {
         event: 'update',
         contentState: {
@@ -231,17 +243,19 @@ export async function handleUnsubscribe(c: Context<{ Bindings: Env }>) {
 // Called when the APNs device token becomes available or rotates.
 // Updates the token in place without touching any subscription state.
 export async function handleDeviceToken(c: Context<{ Bindings: Env }>) {
-  const body = await c.req.json<{ userId: string; deviceToken: string }>()
+  const body = await c.req.json<{ userId: string; deviceToken: string; apnsEnv?: string }>()
   const { userId, deviceToken } = body
+  const apnsEnv = parseApnsEnv(body.apnsEnv)
   if (!userId || !deviceToken) return c.json({ error: 'missing required fields' }, 400)
 
   await c.env.DB.prepare(`
-    INSERT INTO user_devices (user_id, device_token, updated_at)
-    VALUES (?, ?, unixepoch())
+    INSERT INTO user_devices (user_id, device_token, apns_env, updated_at)
+    VALUES (?, ?, ?, unixepoch())
     ON CONFLICT(user_id) DO UPDATE SET
       device_token = excluded.device_token,
+      apns_env = COALESCE(excluded.apns_env, apns_env),
       updated_at = unixepoch()
-  `).bind(userId, deviceToken).run()
+  `).bind(userId, deviceToken, apnsEnv).run()
 
   return c.json({ ok: true })
 }
@@ -249,13 +263,13 @@ export async function handleDeviceToken(c: Context<{ Bindings: Env }>) {
 // POST /push-to-start-token
 // Called when the device's push-to-start token rotates
 export async function handlePushToStartToken(c: Context<{ Bindings: Env }>) {
-  const body = await c.req.json<{ userId: string; pushToStartToken: string }>()
+  const body = await c.req.json<{ userId: string; pushToStartToken: string; apnsEnv?: string }>()
   const { userId, pushToStartToken } = body
   if (!userId || !pushToStartToken) {
     return c.json({ error: 'missing required fields' }, 400)
   }
 
-  await updatePushToStartTokenForUser(c.env.DB, userId, pushToStartToken)
+  await updatePushToStartTokenForUser(c.env.DB, userId, pushToStartToken, parseApnsEnv(body.apnsEnv))
   // Reset start_dispatched so we can retry push-to-start with the new token
   await c.env.DB.prepare('UPDATE launch_subscriptions SET start_dispatched = 0 WHERE user_id = ?').bind(userId).run()
   return c.json({ ok: true })
@@ -412,7 +426,8 @@ export async function sendPushToStart(
     statusId: number
     isWebcastLive: boolean
   },
-  launchName: string
+  launchName: string,
+  apnsEnv?: string | null
 ) {
   try {
     // Atomically claim the subscription before sending — prevents duplicate pushes
@@ -423,7 +438,7 @@ export async function sendPushToStart(
     if (claim.meta.changes === 0) return
 
     const attributes = JSON.parse(attributesJson)
-    const apnsConfig = getApnsConfig(env)
+    const apnsConfig = withApnsEnv(getApnsConfig(env), apnsEnv)
     const now = Math.floor(Date.now() / 1000)
     const result = await pushLiveActivityStart(env.KV, apnsConfig, pushToStartToken, {
       attributes,

@@ -65,6 +65,7 @@ export interface Subscription {
 export interface SubscriptionWithDevice extends Subscription {
   device_token: string
   push_to_start_token: string | null
+  apns_env: string | null     // 'sandbox' | 'production' | NULL (= worker default)
   // Per-user notification prefs (NULL = use default)
   notify_net_change: number | null
   notify_status_change: number | null
@@ -173,7 +174,7 @@ export interface SubscriptionWithDeviceAndEvent extends SubscriptionWithDevice {
 
 export function getSubscriptionsForLaunch(db: D1Database, launchId: string) {
   return db.prepare(`
-    SELECT s.*, ud.device_token, ud.push_to_start_token,
+    SELECT s.*, ud.device_token, ud.push_to_start_token, ud.apns_env,
            up.notify_net_change, up.notify_status_change, up.notify_terminal_status, up.notify_webcast_live,
            s.webcast_notified, l.webcast_live,
            l.image_url, l.rocket_image_url,
@@ -249,25 +250,27 @@ export function deleteSubscription(db: D1Database, userId: string, launchId: str
     .bind(userId, launchId).run()
 }
 
-export function upsertUserDevice(db: D1Database, userId: string, deviceToken: string, pushToStartToken?: string | null) {
+export function upsertUserDevice(db: D1Database, userId: string, deviceToken: string, pushToStartToken?: string | null, apnsEnv?: string | null) {
   return db.prepare(`
-    INSERT INTO user_devices (user_id, device_token, push_to_start_token, pro_active, updated_at)
-    VALUES (?, ?, ?, 0, unixepoch())
+    INSERT INTO user_devices (user_id, device_token, push_to_start_token, apns_env, pro_active, updated_at)
+    VALUES (?, ?, ?, ?, 0, unixepoch())
     ON CONFLICT(user_id) DO UPDATE SET
       device_token = excluded.device_token,
       push_to_start_token = COALESCE(excluded.push_to_start_token, push_to_start_token),
+      apns_env = COALESCE(excluded.apns_env, apns_env),
       updated_at = unixepoch()
-  `).bind(userId, deviceToken, pushToStartToken ?? null).run()
+  `).bind(userId, deviceToken, pushToStartToken ?? null, apnsEnv ?? null).run()
 }
 
-export function updatePushToStartTokenForUser(db: D1Database, userId: string, token: string) {
+export function updatePushToStartTokenForUser(db: D1Database, userId: string, token: string, apnsEnv?: string | null) {
   return db.prepare(`
-    INSERT INTO user_devices (user_id, device_token, push_to_start_token, updated_at)
-    VALUES (?, '', ?, unixepoch())
+    INSERT INTO user_devices (user_id, device_token, push_to_start_token, apns_env, updated_at)
+    VALUES (?, '', ?, ?, unixepoch())
     ON CONFLICT(user_id) DO UPDATE SET
       push_to_start_token = excluded.push_to_start_token,
+      apns_env = COALESCE(excluded.apns_env, apns_env),
       updated_at = unixepoch()
-  `).bind(userId, token).run()
+  `).bind(userId, token, apnsEnv ?? null).run()
 }
 
 /// Immediately fans out all existing upcoming launches to a newly created feed subscription.
@@ -594,7 +597,7 @@ export function resetReminderFlags(db: D1Database, launchId: string) {
 
 export function getSubscriptionsNeedingStart(db: D1Database, now: number) {
   return db.prepare(`
-    SELECT s.*, ud.device_token, ud.push_to_start_token,
+    SELECT s.*, ud.device_token, ud.push_to_start_token, ud.apns_env,
            l.name as launch_name, l.t0, l.window_start, l.window_end, l.ll2_status_id,
            first_te.label   AS first_event_name,
            first_te.fire_at AS first_event_fire_at
@@ -734,7 +737,7 @@ export function getSubscriptionsNeedingReminder(
   const subCol = windowLabel === '24h' ? 'reminded_24h' : windowLabel === '1h' ? 'reminded_1h' : 'reminded_10m'
   const prefCol = windowLabel === '24h' ? 'remind_24h' : windowLabel === '1h' ? 'remind_1h' : 'remind_10m'
   return db.prepare(`
-    SELECT s.id, ud.device_token, s.launch_id, s.user_id, l.name as launch_name, l.t0, l.rocket,
+    SELECT s.id, ud.device_token, ud.apns_env, s.launch_id, s.user_id, l.name as launch_name, l.t0, l.rocket,
            l.image_url, l.rocket_image_url
     FROM launch_subscriptions s
     JOIN user_devices ud ON ud.user_id = s.user_id
@@ -748,6 +751,7 @@ export function getSubscriptionsNeedingReminder(
   `).bind(fromT0, toT0).all<{
     id: string
     device_token: string
+    apns_env: string | null
     launch_id: string
     user_id: string
     launch_name: string
@@ -948,7 +952,7 @@ export function getLaunchesNearT0Combined(db: D1Database, now: number) {
 }
 
 type ReminderRow = {
-  id: string; device_token: string; launch_id: string; user_id: string
+  id: string; device_token: string; apns_env: string | null; launch_id: string; user_id: string
   launch_name: string; t0: number; rocket: string
   image_url: string | null; rocket_image_url: string | null
   window_label: '24h' | '1h' | '10m'
@@ -963,7 +967,7 @@ export function getAllDueReminders(db: D1Database, now: number) {
   const from10m = now + 10 * 60;        const to10m = from10m + toleranceS
 
   const baseSelect = (subCol: string, prefCol: string, label: string) => `
-    SELECT s.id, ud.device_token, s.launch_id, s.user_id, l.name as launch_name, l.t0, l.rocket,
+    SELECT s.id, ud.device_token, ud.apns_env, s.launch_id, s.user_id, l.name as launch_name, l.t0, l.rocket,
            l.image_url, l.rocket_image_url, '${label}' as window_label
     FROM launch_subscriptions s
     JOIN user_devices ud ON ud.user_id = s.user_id
@@ -1009,9 +1013,9 @@ export function upsertTimelineEvents(db: D1Database, launchId: string, events: A
 
 /** Returns distinct users who have a news feed subscription covering the given source.
  *  A subscription with no source entries covers all sources. */
-export function getUsersForNewsSource(db: D1Database, source: string): Promise<{ results: { user_id: string; device_token: string }[] }> {
+export function getUsersForNewsSource(db: D1Database, source: string): Promise<{ results: { user_id: string; device_token: string; apns_env: string | null }[] }> {
   return db.prepare(`
-    SELECT DISTINCT ud.user_id, ud.device_token
+    SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
     FROM feed_subscriptions fs
     JOIN user_devices ud ON ud.user_id = fs.user_id
     WHERE fs.section_type = 'news'
@@ -1020,7 +1024,7 @@ export function getUsersForNewsSource(db: D1Database, source: string): Promise<{
         NOT EXISTS (SELECT 1 FROM feed_subscription_news_sources WHERE user_id = fs.user_id AND feed_id = fs.feed_id)
         OR EXISTS (SELECT 1 FROM feed_subscription_news_sources WHERE user_id = fs.user_id AND feed_id = fs.feed_id AND source = ?)
       )
-  `).bind(source).all<{ user_id: string; device_token: string }>()
+  `).bind(source).all<{ user_id: string; device_token: string; apns_env: string | null }>()
 }
 
 export async function getNewsPreferences(db: D1Database, userId: string): Promise<{ enabled: boolean; sources: string[] }> {
@@ -1142,7 +1146,7 @@ export function getUsersForEventType(
   db: D1Database,
   eventTypeId: number | null,
   windowLabel: EventWindowLabel,
-): Promise<{ results: { user_id: string; device_token: string }[] }> {
+): Promise<{ results: { user_id: string; device_token: string; apns_env: string | null }[] }> {
   const prefCol = windowLabel === '24h' ? 'event_remind_24h'
                 : windowLabel === '1h'  ? 'event_remind_1h'
                 :                         'event_remind_10m'
@@ -1156,7 +1160,7 @@ export function getUsersForEventType(
       )`
 
   return db.prepare(`
-    SELECT DISTINCT ud.user_id, ud.device_token
+    SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
     FROM feed_subscriptions fs
     JOIN user_devices ud ON ud.user_id = fs.user_id
     LEFT JOIN user_preferences up ON up.user_id = fs.user_id
@@ -1164,7 +1168,7 @@ export function getUsersForEventType(
       AND ud.pro_active = 1
       ${typeFilter}
       AND (up.${prefCol} IS NULL OR up.${prefCol} = 1)
-  `).all<{ user_id: string; device_token: string }>()
+  `).all<{ user_id: string; device_token: string; apns_env: string | null }>()
 }
 
 // --- Astronaut notification queries ---
@@ -1203,10 +1207,10 @@ export function upsertAstronautSnapshot(db: D1Database, snap: Omit<AstronautSnap
 
 /** Returns distinct users with an astronauts feed covering the given agency_id.
  *  A feed with no agency entries covers all agencies. */
-export function getUsersForAstronautAgency(db: D1Database, agencyId: number | null): Promise<{ results: { user_id: string; device_token: string }[] }> {
+export function getUsersForAstronautAgency(db: D1Database, agencyId: number | null): Promise<{ results: { user_id: string; device_token: string; apns_env: string | null }[] }> {
   if (agencyId === null) {
     return db.prepare(`
-      SELECT DISTINCT ud.user_id, ud.device_token
+      SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
       FROM feed_subscriptions fs
       JOIN user_devices ud ON ud.user_id = fs.user_id
       WHERE fs.section_type = 'astronauts'
@@ -1215,10 +1219,10 @@ export function getUsersForAstronautAgency(db: D1Database, agencyId: number | nu
           SELECT 1 FROM feed_subscription_astronaut_agencies
           WHERE user_id = fs.user_id AND feed_id = fs.feed_id
         )
-    `).all<{ user_id: string; device_token: string }>()
+    `).all<{ user_id: string; device_token: string; apns_env: string | null }>()
   }
   return db.prepare(`
-    SELECT DISTINCT ud.user_id, ud.device_token
+    SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
     FROM feed_subscriptions fs
     JOIN user_devices ud ON ud.user_id = fs.user_id
     WHERE fs.section_type = 'astronauts'
@@ -1227,7 +1231,7 @@ export function getUsersForAstronautAgency(db: D1Database, agencyId: number | nu
         NOT EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id)
         OR EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id AND agency_id = ?)
       )
-  `).bind(agencyId).all<{ user_id: string; device_token: string }>()
+  `).bind(agencyId).all<{ user_id: string; device_token: string; apns_env: string | null }>()
 }
 
 // --- Pro subscription queries ---
@@ -1280,8 +1284,8 @@ export function getUserIdsByTransactionId(db: D1Database, originalTransactionId:
  *  Used to fan out a silent "pro status changed" push to every device on the same Apple Account. */
 export function getDeviceTokensByTransactionId(db: D1Database, originalTransactionId: string) {
   return db.prepare(`
-    SELECT user_id, device_token FROM user_devices WHERE original_transaction_id = ?
-  `).bind(originalTransactionId).all<{ user_id: string; device_token: string }>()
+    SELECT user_id, device_token, apns_env FROM user_devices WHERE original_transaction_id = ?
+  `).bind(originalTransactionId).all<{ user_id: string; device_token: string; apns_env: string | null }>()
 }
 
 // --- Notification instrumentation ---
@@ -1314,15 +1318,17 @@ export function logNotification(
 /** Returns active Live Activity tokens for a user so we can send an end event on cancellation. */
 export function getActiveActivityTokensForUser(db: D1Database, userId: string) {
   return db.prepare(`
-    SELECT s.id, s.launch_id, s.activity_token, l.t0, l.window_start, l.window_end, l.ll2_status_id
+    SELECT s.id, s.launch_id, s.activity_token, ud.apns_env, l.t0, l.window_start, l.window_end, l.ll2_status_id
     FROM launch_subscriptions s
     JOIN launches l ON l.id = s.launch_id
+    LEFT JOIN user_devices ud ON ud.user_id = s.user_id
     WHERE s.user_id = ?
       AND s.activity_token IS NOT NULL
   `).bind(userId).all<{
     id: string
     launch_id: string
     activity_token: string
+    apns_env: string | null
     t0: number | null
     window_start: number | null
     window_end: number | null
