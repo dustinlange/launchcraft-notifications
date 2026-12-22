@@ -1,3 +1,5 @@
+import type { AstronautLocation } from '../ll2'
+
 // LL2 status IDs used throughout for filtering
 // 1=Go, 2=TBD, 3=Success, 4=Failure, 5=Hold, 6=InFlight, 7=PartialFailure, 8=TBC
 export const LL2_STATUS = {
@@ -438,16 +440,18 @@ export function upsertAstronautsFeedSubscription(
   userId: string,
   feedId: string,
   agencyIds: number[],  // empty = all agencies
-  inSpaceOnly: boolean
+  inSpaceOnly: boolean,
+  location: AstronautLocation | null  // null = all locations
 ) {
   const stmts = [
     db.prepare(`
-      INSERT INTO feed_subscriptions (user_id, feed_id, section_type, in_space_only)
-      VALUES (?, ?, 'astronauts', ?)
+      INSERT INTO feed_subscriptions (user_id, feed_id, section_type, in_space_only, astronaut_location)
+      VALUES (?, ?, 'astronauts', ?, ?)
       ON CONFLICT(user_id, feed_id) DO UPDATE SET
         section_type = 'astronauts',
-        in_space_only = excluded.in_space_only
-    `).bind(userId, feedId, inSpaceOnly ? 1 : 0),
+        in_space_only = excluded.in_space_only,
+        astronaut_location = excluded.astronaut_location
+    `).bind(userId, feedId, inSpaceOnly ? 1 : 0, location),
     db.prepare('DELETE FROM feed_subscription_astronaut_agencies WHERE user_id = ? AND feed_id = ?').bind(userId, feedId),
     ...agencyIds.map(id =>
       db.prepare('INSERT OR IGNORE INTO feed_subscription_astronaut_agencies (user_id, feed_id, agency_id) VALUES (?, ?, ?)')
@@ -1207,31 +1211,31 @@ export function upsertAstronautSnapshot(db: D1Database, snap: Omit<AstronautSnap
 
 /** Returns distinct users with an astronauts feed covering the given agency_id.
  *  A feed with no agency entries covers all agencies. */
-export function getUsersForAstronautAgency(db: D1Database, agencyId: number | null): Promise<{ results: { user_id: string; device_token: string; apns_env: string | null }[] }> {
-  if (agencyId === null) {
-    return db.prepare(`
-      SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
-      FROM feed_subscriptions fs
-      JOIN user_devices ud ON ud.user_id = fs.user_id
-      WHERE fs.section_type = 'astronauts'
-        AND ud.pro_active = 1
-        AND NOT EXISTS (
-          SELECT 1 FROM feed_subscription_astronaut_agencies
-          WHERE user_id = fs.user_id AND feed_id = fs.feed_id
-        )
-    `).all<{ user_id: string; device_token: string; apns_env: string | null }>()
-  }
+/// Users to notify about an astronaut of `agencyId` launching or returning
+/// from `location` (null = couldn't be determined). Subscriptions with no
+/// location filter always match; a filtered one matches only that location.
+export function getUsersForAstronautAgency(
+  db: D1Database,
+  agencyId: number | null,
+  location: AstronautLocation | null,
+): Promise<{ results: { user_id: string; device_token: string; apns_env: string | null }[] }> {
+  // `= NULL` is never true, so an unknown location only reaches unfiltered subscriptions.
+  const agencyClause = agencyId === null
+    ? 'NOT EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id)'
+    : `(
+        NOT EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id)
+        OR EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id AND agency_id = ?)
+      )`
+  const binds: (number | string | null)[] = agencyId === null ? [location] : [agencyId, location]
   return db.prepare(`
     SELECT DISTINCT ud.user_id, ud.device_token, ud.apns_env
     FROM feed_subscriptions fs
     JOIN user_devices ud ON ud.user_id = fs.user_id
     WHERE fs.section_type = 'astronauts'
       AND ud.pro_active = 1
-      AND (
-        NOT EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id)
-        OR EXISTS (SELECT 1 FROM feed_subscription_astronaut_agencies WHERE user_id = fs.user_id AND feed_id = fs.feed_id AND agency_id = ?)
-      )
-  `).bind(agencyId).all<{ user_id: string; device_token: string; apns_env: string | null }>()
+      AND ${agencyClause}
+      AND (fs.astronaut_location IS NULL OR fs.astronaut_location = ?)
+  `).bind(...binds).all<{ user_id: string; device_token: string; apns_env: string | null }>()
 }
 
 // --- Pro subscription queries ---

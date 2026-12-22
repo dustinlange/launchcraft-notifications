@@ -1,5 +1,5 @@
 import { Env } from '../index'
-import { createLL2Client } from '../ll2'
+import { createLL2Client, astronautLocationFromFlights, type AstronautLocation } from '../ll2'
 import {
   getAllAstronautSnapshots,
   upsertAstronautSnapshot,
@@ -21,8 +21,8 @@ export async function pollAstronauts(env: Env): Promise<void> {
     in_space: boolean
     image: { image_url: string; thumbnail_url: string } | null
   }>
+  const client = createLL2Client(env.LL2_API_KEY)
   try {
-    const client = createLL2Client(env.LL2_API_KEY)
     astronauts = await client.getAstronauts(200)
   } catch (err) {
     console.error('pollAstronauts: failed to fetch astronauts from LL2', err)
@@ -47,7 +47,16 @@ export async function pollAstronauts(env: Env): Promise<void> {
     if (existing && existing.in_space !== newInSpace) {
       // Status changed — notify subscribers
       const agencyId = astronaut.agency?.id ?? null
-      const { results: users } = await getUsersForAstronautAgency(env.DB, agencyId)
+      // Where they launched to / returned from, for location-filtered feeds.
+      // Only fetched on a change (rare). If it fails, only feeds without a
+      // location filter are notified.
+      let location: AstronautLocation | null = null
+      try {
+        location = astronautLocationFromFlights(await client.getAstronautFlights(astronaut.id))
+      } catch (err) {
+        console.error(`pollAstronauts: failed to fetch flights for astronaut ${astronaut.id}`, err)
+      }
+      const { results: users } = await getUsersForAstronautAgency(env.DB, agencyId, location)
 
       if (users.length > 0) {
         const wasInSpace = existing.in_space === 1

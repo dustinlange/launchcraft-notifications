@@ -4,6 +4,7 @@ import { getLaunch, upsertLaunch, upsertSubscription, upsertUserDevice, updatePu
 import { syncLaunchById } from './ll2-poller'
 import { pushLiveActivityStart, pushLiveActivityUpdate, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
+import { ASTRONAUT_LOCATIONS, type AstronautLocation } from '../ll2'
 
 const DEFAULT_START_WINDOW_S = 60 * 60  // fallback: send push-to-start if T-0 is within 1 hour
 
@@ -366,6 +367,7 @@ export async function handleSubscribeToFeed(c: Context<{ Bindings: Env }>) {
     // astronauts
     agencyIds?: number[]
     inSpaceOnly?: boolean
+    location?: string | null   // AstronautLocation; missing/null = all
   }>()
   const { userId, feedId, sectionType } = body
   if (!userId || !feedId || !sectionType) return c.json({ error: 'missing userId, feedId, or sectionType' }, 400)
@@ -390,7 +392,13 @@ export async function handleSubscribeToFeed(c: Context<{ Bindings: Env }>) {
     await upsertNewsFeedSubscription(c.env.DB, userId, feedId, sources)
   } else if (sectionType === 'astronauts') {
     const agencyIds = Array.isArray(body.agencyIds) ? body.agencyIds : []
-    await upsertAstronautsFeedSubscription(c.env.DB, userId, feedId, agencyIds, body.inSpaceOnly ?? false)
+    const inSpaceOnly = body.inSpaceOnly ?? false
+    // A location only means something for in-space feeds; unknown values
+    // (e.g. a newer app's location) fall back to all rather than failing.
+    const location = inSpaceOnly && ASTRONAUT_LOCATIONS.includes(body.location as AstronautLocation)
+      ? body.location as AstronautLocation
+      : null
+    await upsertAstronautsFeedSubscription(c.env.DB, userId, feedId, agencyIds, inSpaceOnly, location)
   } else {
     return c.json({ error: 'invalid sectionType' }, 400)
   }

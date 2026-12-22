@@ -78,12 +78,42 @@ export interface LL2Astronaut {
   image: { image_url: string; thumbnail_url: string } | null
 }
 
+/// Where an astronaut in space is. Same raw values as the iOS app's
+/// `AstronautLocation`, which sends them as a feed subscription's location.
+export type AstronautLocation = 'iss' | 'tiangong' | 'free_flying'
+
+export const ASTRONAUT_LOCATIONS: readonly AstronautLocation[] = ['iss', 'tiangong', 'free_flying']
+
+export interface LL2AstronautFlight {
+  net: string | null
+  program: { name: string | null }[] | null
+}
+
+/// The location of the flight an astronaut is on (or just returned from):
+/// their latest launch that has already happened. A station program wins;
+/// any other flight is free-flying. null when there's no such flight.
+/// Keep in sync with the iOS app's `Astronaut.currentLocation`.
+export function astronautLocationFromFlights(flights: LL2AstronautFlight[], now = Date.now()): AstronautLocation | null {
+  let latest: { flight: LL2AstronautFlight; time: number } | null = null
+  for (const flight of flights) {
+    const time = flight.net ? Date.parse(flight.net) : NaN
+    if (Number.isNaN(time) || time > now) continue
+    if (!latest || time > latest.time) latest = { flight, time }
+  }
+  if (!latest) return null
+  const programs = (latest.flight.program ?? []).map(p => (p.name ?? '').toLowerCase())
+  if (programs.some(n => n.includes('international space station'))) return 'iss'
+  if (programs.some(n => n.includes('tiangong'))) return 'tiangong'
+  return 'free_flying'
+}
+
 export interface LL2Client {
   getUpcomingLaunches(limit?: number): Promise<LL2Launch[]>
   getLaunch(id: string): Promise<LL2Launch | null>
   getLaunchesByIds(ids: string[]): Promise<LL2Launch[]>
   getUpcomingEvents(limit?: number): Promise<LL2Event[]>
   getAstronauts(limit?: number): Promise<LL2Astronaut[]>
+  getAstronautFlights(id: number): Promise<LL2AstronautFlight[]>
 }
 
 // LL2's list endpoint doesn't support id__in/ids, but the plain `id` filter
@@ -158,6 +188,18 @@ export function createLL2Client(apiKey: string): LL2Client {
       if (!res.ok) throw new Error(`LL2 astronauts fetch failed: ${res.status}`)
       const data = await res.json<{ results: LL2Astronaut[] }>()
       return data.results
+    },
+
+    async getAstronautFlights(id: number): Promise<LL2AstronautFlight[]> {
+      // The detail endpoint includes each flight with its programs, which
+      // tell which station (if any) the flight went to.
+      const url = `${LL2_BASE}/astronauts/${id}/?mode=detailed`
+      console.log(`LL2 GET ${url}`)
+      const res = await fetch(url, { headers })
+      console.log(`LL2 astronaut detail response: ${res.status}`)
+      if (!res.ok) throw new Error(`LL2 astronaut detail fetch failed: ${res.status}`)
+      const data = await res.json<{ flights?: LL2AstronautFlight[] }>()
+      return data.flights ?? []
     },
   }
 }
