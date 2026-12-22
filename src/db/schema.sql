@@ -224,6 +224,7 @@ CREATE TABLE IF NOT EXISTS feed_templates (
   news_sources   TEXT    NOT NULL DEFAULT '[]',           -- JSON string array e.g. ["NASA"] (empty = all sources)
   crewed_only    INTEGER,                                 -- NULL = all missions, 1 = crewed only, 0 = uncrewed only
   in_space_only  INTEGER NOT NULL DEFAULT 0,
+  astronaut_location TEXT,                                -- astronauts: 'iss'|'tiangong'|'free_flying', NULL = all
   launch_layout  TEXT    NOT NULL DEFAULT 'list',         -- 'list' | 'card'
   enabled        INTEGER NOT NULL DEFAULT 1,
   created_at     INTEGER NOT NULL DEFAULT (unixepoch())
