@@ -135,7 +135,7 @@ async function getCachedJwt(kv: KVNamespace, config: ApnsConfig): Promise<string
   return jwt
 }
 
-async function sendApns(
+export async function sendApns(
   kv: KVNamespace,
   config: ApnsConfig,
   deviceToken: string,

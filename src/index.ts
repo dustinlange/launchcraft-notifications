@@ -18,7 +18,7 @@ import { handleLL2Proxy } from './handlers/ll2-proxy'
 import { handleSNAPIProxy } from './handlers/snapi-proxy'
 import { handleProStatus } from './handlers/pro-status'
 import { handleGetFeedTemplates } from './handlers/feed-templates'
-import { handleAppStoreNotification } from './handlers/appstore-notifications'
+import { handleAppStoreNotification, handleAdminApnsToken } from './handlers/appstore-notifications'
 import { handleAdminMetrics } from './handlers/admin-metrics'
 import { handleAppStoreAnalytics, refreshAppStoreData } from './handlers/app-store-analytics'
 import { handleGetWhatsNew, handleGetWhatsNewVersions, handleListVersions, handleCreateVersion, handleDeleteVersion, handleListItems, handleCreateItem, handleUpdateItem, handleDeleteItem, handleReorderItems } from './handlers/whats-new'
@@ -125,6 +125,7 @@ app.use('/admin/*', async (c, next) => {
 })
 app.get('/admin/metrics', handleAdminMetrics)
 app.get('/admin/app-store', handleAppStoreAnalytics)
+app.put('/admin/apns-token', handleAdminApnsToken)
 
 app.get('/admin/whats-new/versions', handleListVersions)
 app.post('/admin/whats-new/versions', handleCreateVersion)

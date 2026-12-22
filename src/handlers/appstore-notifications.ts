@@ -2,8 +2,24 @@ import { Context } from 'hono'
 import { Env } from '../index'
 import { setProActiveByTransactionId, getUserIdsByTransactionId, getDeviceTokensByTransactionId, logNotification } from '../db/queries'
 import { endActiveLiveActivities } from './pro-status'
-import { pushSilentProStatusChange, pushAlertNotification, withApnsEnv } from '../apns'
+import { pushSilentProStatusChange, pushAlertNotification, sendApns, withApnsEnv } from '../apns'
 import { getApnsConfig } from './webhook'
+
+const ADMIN_TOKEN_KEY = 'admin_apns_token'
+const ADMIN_ENV_KEY   = 'admin_apns_env'
+const MISSIONCONTROL_BUNDLE_ID = 'com.dustinlange.MissionControl'
+
+// PUT /admin/apns-token — called by MissionControl on launch to register its push token
+export async function handleAdminApnsToken(c: Context<{ Bindings: Env }>) {
+  let body: { token?: string; env?: string }
+  try { body = await c.req.json() } catch { return c.json({ error: 'invalid json' }, 400) }
+  if (!body.token) return c.json({ error: 'missing token' }, 400)
+  await Promise.all([
+    c.env.KV.put(ADMIN_TOKEN_KEY, body.token),
+    c.env.KV.put(ADMIN_ENV_KEY, body.env ?? 'sandbox'),
+  ])
+  return c.json({ ok: true })
+}
 
 // Notification types that mean the subscription is no longer active.
 // DID_FAIL_TO_RENEW is intentionally excluded — Apple provides a billing grace period
@@ -90,6 +106,24 @@ export async function handleAppStoreNotification(c: Context<{ Bindings: Env }>) 
   }
 
   console.log(`[appstore-notification] set pro_active=${active ? 1 : 0} for ${meta.changes} device(s) txId=${originalTransactionId}`)
+
+  // On a new subscription, alert the admin via MissionControl push notification.
+  if (notificationType === 'SUBSCRIBED') {
+    c.executionCtx.waitUntil((async () => {
+      const [adminToken, adminEnv] = await Promise.all([
+        c.env.KV.get(ADMIN_TOKEN_KEY),
+        c.env.KV.get(ADMIN_ENV_KEY),
+      ])
+      if (adminToken) {
+        const apnsConfig = { ...getApnsConfig(c.env), env: (adminEnv ?? 'sandbox') as 'production' | 'sandbox' }
+        const productId = transactionInfo?.productId ?? 'unknown plan'
+        const result = await sendApns(c.env.KV, apnsConfig, adminToken, 'alert', MISSIONCONTROL_BUNDLE_ID, {
+          aps: { alert: { title: 'New Subscriber 🎉', body: productId }, sound: 'default' },
+        })
+        console.log(`[appstore-notification] admin push result: ${result.status} ${result.body}`)
+      }
+    })())
+  }
 
   // Fan out a silent push to every affected device so the running app hears about the change
   // immediately — without needing a foreground/background transition.
