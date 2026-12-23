@@ -3,6 +3,7 @@ import { Env } from '../index'
 import { getLaunch, upsertLaunch, upsertTimelineEvents, getSubscriptionsForLaunch, markSuccessAt, TERMINAL_IDS, LL2_STATUS, clearDeviceToken } from '../db/queries'
 import { pushAlertNotification, withApnsEnv } from '../apns'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
+import { imminentDelay } from '../delay'
 
 // POST /webhook
 export async function handleWebhook(c: Context<{ Bindings: Env }>) {
@@ -56,6 +57,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
 
   if (!statusChanged && !t0Changed) return c.json({ ok: true })
 
+  const delay = imminentDelay(prev.t0, body.t0)
   const apnsConfig = getApnsConfig(c.env)
   const { results: subs } = await getSubscriptionsForLaunch(c.env.DB, body.id)
 
@@ -75,8 +77,10 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
           isWebcastLive: false,
           landingSuccess: sub.landing_success === null ? null : sub.landing_success === 1,
         },
-        alertTitle: statusChanged ? `${body.name}: ${statusLabel(body.ll2StatusId)}` : undefined,
-        alertBody: t0Changed && body.t0 ? `Launch window updated` : undefined,
+        alertTitle: delay && !isTerminal
+          ? `${body.name}: Delayed by ${delay}`
+          : statusChanged ? `${body.name}: ${statusLabel(body.ll2StatusId)}` : undefined,
+        alertBody: t0Changed && body.t0 ? (delay ? `Delayed by ${delay}` : `Launch window updated`) : undefined,
         dismissalDate: isTerminal ? Math.floor(Date.now() / 1000) + 60 * 30 : undefined,
       })
     }
@@ -96,10 +100,10 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
 
     if (statusChanged && (isTerminal ? wantsTerminal : wantsStatusChange)) {
       const result = await pushAlertNotification(c.env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
-        title: isTerminal ? terminalTitle(body.ll2StatusId) : 'Status Changed',
+        title: isTerminal ? terminalTitle(body.ll2StatusId) : delay ? `Launch Delayed by ${delay}` : 'Status Changed',
         body: isTerminal
           ? statusBody(body.ll2StatusId, body.name, body.rocket)
-          : `${body.name} status has changed from ${statusLabel(prev.ll2_status_id)} to ${statusLabel(body.ll2StatusId)}`,
+          : `${body.name} status has changed from ${statusLabel(prev.ll2_status_id)} to ${statusLabel(body.ll2StatusId)}${delay ? ` · Delayed by ${delay}` : ''}`,
         launchId: body.id,
         type: 'status_change',
         imageUrl: launchImageUrl,
@@ -107,12 +111,15 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
       await handleStaleToken(result)
     } else if (t0Changed && body.t0 && wantsNetChange) {
       const result = await pushAlertNotification(c.env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
-        title: 'Schedule Changed',
-        body: new Date(body.t0 * 1000).toUTCString(),
+        title: delay ? `Launch Delayed by ${delay}` : 'Schedule Changed',
+        body: delay
+          ? `Delayed by ${delay} · ${new Date(body.t0 * 1000).toUTCString()}`
+          : new Date(body.t0 * 1000).toUTCString(),
         launchId: body.id,
         type: 'schedule_change',
         t0: body.t0,
         launchName: body.name,
+        delayText: delay ?? undefined,
         imageUrl: launchImageUrl,
       })
       await handleStaleToken(result)

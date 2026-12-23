@@ -79,6 +79,7 @@ export interface AlertPayload {
   type: 'reminder' | 'status_change' | 'schedule_change' | 'news' | 'event_reminder' | 'astronaut_status' | 'pro_expired'
   t0?: number        // unix timestamp; included for schedule_change so iOS can format locally
   launchName?: string
+  delayText?: string   // e.g. "2h 15m"; set for delays to imminent launches so iOS keeps it when reformatting the body
   articleUrl?: string  // included for news notifications so iOS can open the article on tap
   imageUrl?: string    // image URL for the Notification Service Extension to attach
   eventId?: number     // LL2 event ID; included for event_reminder so iOS can deep-link to the event
@@ -249,6 +250,7 @@ export async function pushAlertNotification(
     notificationType: alert.type,
     ...(alert.t0 !== undefined ? { t0: alert.t0 } : {}),
     ...(alert.launchName !== undefined ? { launchName: alert.launchName } : {}),
+    ...(alert.delayText !== undefined ? { delayText: alert.delayText } : {}),
     ...(alert.articleUrl !== undefined ? { articleUrl: alert.articleUrl } : {}),
     ...(alert.imageUrl !== undefined ? { imageUrl: alert.imageUrl } : {}),
     ...(alert.eventId !== undefined ? { eventId: alert.eventId } : {}),

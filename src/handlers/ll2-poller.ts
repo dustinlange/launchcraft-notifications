@@ -4,6 +4,7 @@ import { createLL2Client, mapT0, parseRelativeTime } from '../ll2'
 import { pushAlertNotification, withApnsEnv } from '../apns'
 import { pushLiveActivityUpdateAndClearOnFailure } from '../liveActivityPush'
 import { getApnsConfig } from './webhook'
+import { imminentDelay } from '../delay'
 
 export async function pollLL2(env: Env) {
   const client = createLL2Client(env.LL2_API_KEY)
@@ -256,9 +257,8 @@ async function syncLaunch(env: Env, ll2: {
   const apnsConfig = getApnsConfig(env)
   const { results: subs } = await getSubscriptionsForLaunch(env.DB, ll2.id)
 
-  // Determine whether this is a same-day delay so we can surface friendlier copy.
-  const delaySeconds = (prev?.t0 != null && t0 != null) ? t0 - prev.t0 : 0
-  const isDelayedToday = delaySeconds > 60 && prev?.t0 != null && isToday(prev.t0)
+  // Set only when a launch due within 24 hours has been pushed back.
+  const delay = imminentDelay(prev.t0, t0)
 
   await Promise.allSettled(subs.map(async (sub) => {
     if (sub.activity_token) {
@@ -278,16 +278,16 @@ async function syncLaunch(env: Env, ll2: {
           isWebcastLive: webcastLiveNew === 1,
           landingSuccess: landingSuccess,
         },
-        alertTitle: statusChanged
-          ? `${ll2.name}: ${statusLabel(ll2StatusId)}`
-          : webcastJustWentLive
-            ? 'Webcast is Live!'
-            : isDelayedToday
-              ? `${ll2.name}: Delayed`
+        alertTitle: delay && !isTerminal
+          ? `${ll2.name}: Delayed by ${delay}`
+          : statusChanged
+            ? `${ll2.name}: ${statusLabel(ll2StatusId)}`
+            : webcastJustWentLive
+              ? 'Webcast is Live!'
               : `${ll2.name}: Schedule Updated`,
         alertBody: t0Changed && t0
-          ? isDelayedToday
-            ? `Delayed by ${formatDelay(delaySeconds)} · New window: ${new Date(t0 * 1000).toUTCString()}`
+          ? delay
+            ? `Delayed by ${delay} · New window: ${new Date(t0 * 1000).toUTCString()}`
             : `New window: ${new Date(t0 * 1000).toUTCString()}`
           : undefined,
         dismissalDate: isTerminal ? Math.floor(Date.now() / 1000) + 60 * 30 : undefined,
@@ -314,19 +314,19 @@ async function syncLaunch(env: Env, ll2: {
       await markWebcastNotified(env.DB, sub.id)
     } else if (statusChanged && (isTerminal ? wantsTerminal : wantsStatusChange)) {
       const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
-        title: isTerminal ? terminalTitle(ll2StatusId) : 'Status Changed',
+        title: isTerminal ? terminalTitle(ll2StatusId) : delay ? `Launch Delayed by ${delay}` : 'Status Changed',
         body: isTerminal
           ? statusBody(ll2StatusId, ll2.name, ll2.rocket.configuration.name)
-          : `${ll2.name} status has changed from ${statusLabel(prev.ll2_status_id)} to ${statusLabel(ll2StatusId)}`,
+          : `${ll2.name} status has changed from ${statusLabel(prev.ll2_status_id)} to ${statusLabel(ll2StatusId)}${delay ? ` · Delayed by ${delay}` : ''}`,
         launchId: ll2.id,
         type: 'status_change',
         imageUrl: launchImageUrl,
       })
       await logNotification(env.DB, 'status_change', sub.user_id, result.ok)
     } else if (t0Changed && t0 && wantsNetChange) {
-      const title = isDelayedToday ? 'Launch Delayed' : 'Launch Rescheduled'
-      const body = isDelayedToday
-        ? `Delayed by ${formatDelay(delaySeconds)} · ${new Date(t0 * 1000).toUTCString()}`
+      const title = delay ? `Launch Delayed by ${delay}` : 'Launch Rescheduled'
+      const body = delay
+        ? `Delayed by ${delay} · ${new Date(t0 * 1000).toUTCString()}`
         : new Date(t0 * 1000).toUTCString()
       const result = await pushAlertNotification(env.KV, withApnsEnv(apnsConfig, sub.apns_env), sub.device_token, {
         title,
@@ -335,6 +335,7 @@ async function syncLaunch(env: Env, ll2: {
         type: 'schedule_change',
         t0,
         launchName: ll2.name,
+        delayText: delay ?? undefined,
         imageUrl: launchImageUrl,
       })
       await logNotification(env.DB, 'schedule_change', sub.user_id, result.ok)
@@ -361,23 +362,6 @@ function statusLabel(id: number): string {
     [LL2_STATUS.PAYLOAD_DEPLOYED]: 'Payload Deployed',
   }
   return m[id] ?? `Status ${id}`
-}
-
-function isToday(unixSeconds: number): boolean {
-  const now = new Date()
-  const d = new Date(unixSeconds * 1000)
-  return d.getUTCFullYear() === now.getUTCFullYear()
-    && d.getUTCMonth() === now.getUTCMonth()
-    && d.getUTCDate() === now.getUTCDate()
-}
-
-function formatDelay(seconds: number): string {
-  const totalMinutes = Math.round(Math.abs(seconds) / 60)
-  if (totalMinutes < 60) return `${totalMinutes} minute${totalMinutes !== 1 ? 's' : ''}`
-  const hours = Math.floor(totalMinutes / 60)
-  const minutes = totalMinutes % 60
-  if (minutes === 0) return `${hours} hour${hours !== 1 ? 's' : ''}`
-  return `${hours}h ${minutes}m`
 }
 
 function statusBody(id: number, name: string, rocket: string): string {
