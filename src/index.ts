@@ -22,6 +22,7 @@ import { handleAppStoreNotification, handleAdminApnsToken } from './handlers/app
 import { handleAdminMetrics } from './handlers/admin-metrics'
 import { handleAppStoreAnalytics, handleAppStoreReviews, refreshAppStoreData } from './handlers/app-store-analytics'
 import { handleSearch } from './handlers/search'
+import { handleGetSearchViews, handleRecordSearchView } from './handlers/search-views'
 import { backfillStep, incrementalSync, handleLaunchIndexStatus, handleLaunchIndexControl } from './handlers/launch-index'
 import { handleGetWhatsNew, handleGetWhatsNewVersions, handleListVersions, handleCreateVersion, handleDeleteVersion, handleListItems, handleCreateItem, handleUpdateItem, handleDeleteItem, handleReorderItems } from './handlers/whats-new'
 
@@ -95,6 +96,8 @@ app.delete('/feed-subscription', handleUnsubscribeFromFeed)
 
 app.get('/feed-templates', handleGetFeedTemplates)
 app.get('/search', handleSearch)
+app.get('/search/views', handleGetSearchViews)
+app.post('/search/view', handleRecordSearchView)
 app.get('/news-sources', handleGetNewsSources)
 app.get('/article-extract', handleArticleExtract)
 app.get('/launch-extras', handleGetLaunchExtras)
