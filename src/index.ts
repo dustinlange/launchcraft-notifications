@@ -21,6 +21,7 @@ import { handleGetFeedTemplates } from './handlers/feed-templates'
 import { handleAppStoreNotification, handleAdminApnsToken } from './handlers/appstore-notifications'
 import { handleAdminMetrics } from './handlers/admin-metrics'
 import { handleAppStoreAnalytics, refreshAppStoreData } from './handlers/app-store-analytics'
+import { backfillStep, incrementalSync, handleLaunchIndexStatus, handleLaunchIndexControl } from './handlers/launch-index'
 import { handleGetWhatsNew, handleGetWhatsNewVersions, handleListVersions, handleCreateVersion, handleDeleteVersion, handleListItems, handleCreateItem, handleUpdateItem, handleDeleteItem, handleReorderItems } from './handlers/whats-new'
 
 export interface Env {
@@ -126,6 +127,8 @@ app.use('/admin/*', async (c, next) => {
 app.get('/admin/metrics', handleAdminMetrics)
 app.get('/admin/app-store', handleAppStoreAnalytics)
 app.put('/admin/apns-token', handleAdminApnsToken)
+app.get('/admin/launch-index', handleLaunchIndexStatus)
+app.post('/admin/launch-index', handleLaunchIndexControl)
 
 app.get('/admin/whats-new/versions', handleListVersions)
 app.post('/admin/whats-new/versions', handleCreateVersion)
@@ -187,6 +190,20 @@ export default {
     // ─── Every hour, offset to minute :05 ────────────────────────────────────
     if (now % 3600 >= 300 && now % 3600 < 360) {
       ctx.waitUntil(refreshAppStoreData(env).catch(err => console.error('[app-store] refresh failed:', err)))
+    }
+
+    // Search index backfill + incremental sync. Odd minutes that don't coincide with the
+    // 5-minute LL2 poll (:00) so the two never fire LL2 requests in the same invocation.
+    // Each run makes at most one LL2 call and is capped at 40 calls/hour (see launch-index.ts).
+    {
+      const minute = Math.floor(now / 60)
+      if (minute % 2 === 1 && minute % 5 !== 0) {
+        ctx.waitUntil(
+          backfillStep(env)
+            .then(() => incrementalSync(env))
+            .catch(err => console.error('[launch-index] failed:', err))
+        )
+      }
     }
 
     // Dead man's switch — ping healthchecks.io so we get alerted if the cron stops firing
