@@ -57,7 +57,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
 
   if (!statusChanged && !t0Changed) return c.json({ ok: true })
 
-  const delay = imminentDelay(prev.t0, body.t0)
+  const delay = imminentDelay(prev.t0, body.t0, body.ll2StatusId)
   const apnsConfig = getApnsConfig(c.env)
   const { results: subs } = await getSubscriptionsForLaunch(c.env.DB, body.id)
 
@@ -77,7 +77,7 @@ export async function handleWebhook(c: Context<{ Bindings: Env }>) {
           isWebcastLive: false,
           landingSuccess: sub.landing_success === null ? null : sub.landing_success === 1,
         },
-        alertTitle: delay && !isTerminal
+        alertTitle: delay
           ? `${body.name}: Delayed by ${delay}`
           : statusChanged ? `${body.name}: ${statusLabel(body.ll2StatusId)}` : undefined,
         alertBody: t0Changed && body.t0 ? (delay ? `Delayed by ${delay}` : `Launch window updated`) : undefined,

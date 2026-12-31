@@ -1,10 +1,14 @@
+import { LL2_STATUS, TERMINAL_IDS } from './db/queries'
+
 // A launch counts as imminent if its old T-0 is within 24 hours of now, in either
 // direction: slips are often published shortly after the old T-0 has passed.
 const WINDOW_SECONDS = 24 * 60 * 60
 
 // Returns how long an imminent launch has slipped, e.g. "45 minutes", "2h 15m"
-// or "1d 3h". Null when it isn't a delay or the launch wasn't imminent.
-export function imminentDelay(prevT0: number | null, t0: number | null): string | null {
+// or "1d 3h". Null when it isn't a delay, the launch wasn't imminent, or it has
+// already lifted off (a later T-0 then only records when it actually launched).
+export function imminentDelay(prevT0: number | null, t0: number | null, statusId: number): string | null {
+  if (statusId === LL2_STATUS.IN_FLIGHT || TERMINAL_IDS.includes(statusId as any)) return null
   if (prevT0 == null || t0 == null) return null
   const delaySeconds = t0 - prevT0
   const secondsUntilPrevT0 = prevT0 - Date.now() / 1000

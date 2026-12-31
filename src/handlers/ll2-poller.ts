@@ -258,7 +258,7 @@ async function syncLaunch(env: Env, ll2: {
   const { results: subs } = await getSubscriptionsForLaunch(env.DB, ll2.id)
 
   // Set only when a launch due within 24 hours has been pushed back.
-  const delay = imminentDelay(prev.t0, t0)
+  const delay = imminentDelay(prev.t0, t0, ll2StatusId)
 
   await Promise.allSettled(subs.map(async (sub) => {
     if (sub.activity_token) {
@@ -278,7 +278,7 @@ async function syncLaunch(env: Env, ll2: {
           isWebcastLive: webcastLiveNew === 1,
           landingSuccess: landingSuccess,
         },
-        alertTitle: delay && !isTerminal
+        alertTitle: delay
           ? `${ll2.name}: Delayed by ${delay}`
           : statusChanged
             ? `${ll2.name}: ${statusLabel(ll2StatusId)}`
