@@ -65,38 +65,74 @@ async function ascGet(env: Env, path: string): Promise<Response> {
   return fetch(`${ASC_BASE}${path}`, { headers: { Authorization: `Bearer ${jwt}` } })
 }
 
+// ─── Currency ────────────────────────────────────────────────────────────────
+
+// Units of each currency per 1 USD. Apple reports proceeds in local currency.
+async function getUsdRates(env: Env): Promise<Record<string, number>> {
+  const cached = await env.KV.get<Record<string, number>>('fx_usd_rates', 'json')
+  if (cached) return cached
+  const res = await fetch('https://open.er-api.com/v6/latest/USD')
+  if (!res.ok) throw new Error(`FX API ${res.status}`)
+  const { rates } = await res.json<{ rates?: Record<string, number> }>()
+  if (!rates) throw new Error('FX API returned no rates')
+  await env.KV.put('fx_usd_rates', JSON.stringify(rates), { expirationTtl: 24 * 3600 })
+  return rates
+}
+
+function toUsd(amount: number, currency: string, rates: Record<string, number>): number {
+  if (amount === 0 || currency === 'USD') return amount
+  const rate = rates[currency]
+  if (!rate) throw new Error(`no FX rate for ${currency}`)
+  return amount / rate
+}
+
+// ─── Apps ────────────────────────────────────────────────────────────────────
+
+const APP_KEYS = ['launchcraft', 'mojimask'] as const
+type AppKey = typeof APP_KEYS[number]
+
+// Sales reports identify in-app purchases by the parent app's SKU, so both are needed
+interface AscApp { id: string; sku: string }
+
+function parseAppKey(value: string | undefined): AppKey | null {
+  return APP_KEYS.find(k => k === (value ?? 'launchcraft')) ?? null
+}
+
+const cacheKeyFor = (app: AppKey) => app === 'launchcraft' ? CACHE_KEY : `${CACHE_KEY}:${app}`
+
+async function resolveApp(env: Env, app: AppKey): Promise<AscApp> {
+  const cached = await env.KV.get<AscApp>(`asc_app:${app}`, 'json')
+  if (cached) return cached
+  const query = app === 'launchcraft' ? `filter[id]=${env.ASC_APP_ID}` : 'filter[bundleId]=com.dustinlange.mojimask'
+  const res = await ascGet(env, `/v1/apps?${query}&fields[apps]=sku`)
+  if (!res.ok) throw new Error(`App lookup ${res.status}`)
+  const { data } = await res.json<{ data: Array<{ id: string; attributes: { sku: string } }> }>()
+  if (!data[0]) throw new Error(`App Store Connect has no app for ${app}`)
+  const found = { id: data[0].id, sku: data[0].attributes.sku }
+  await env.KV.put(`asc_app:${app}`, JSON.stringify(found), { expirationTtl: 7 * 86400 })
+  return found
+}
+
 // ─── Rating ──────────────────────────────────────────────────────────────────
 
-async function fetchRating(env: Env): Promise<{ average: number | null; count: number }> {
-  // customerRatingSummaries gives per-territory rating data; sum for global counts
-  const res = await ascGet(env, `/v1/apps/${env.ASC_APP_ID}?fields[apps]=name`)
-  if (!res.ok) {
-    throw new Error(`Rating API ${res.status}`)
-  }
-  // Try the ratingSummary sub-resource
-  const ratingsRes = await ascGet(env, `/v1/apps/${env.ASC_APP_ID}/customerRatingSummaries?limit=200`)
-  if (!ratingsRes.ok) {
-    return { average: null, count: 0 }
-  }
-  const json = await ratingsRes.json<{ data: Array<{ attributes: { ratingCount?: number; ratingAverage?: number } }> }>()
-  let totalCount = 0
-  let weightedSum = 0
-  for (const item of json.data) {
-    const count = item.attributes.ratingCount ?? 0
-    const avg   = item.attributes.ratingAverage ?? 0
-    totalCount += count
-    weightedSum += count * avg
-  }
-  const average = totalCount > 0 ? Math.round((weightedSum / totalCount) * 10) / 10 : null
-  return { average, count: totalCount }
+// App Store Connect has no aggregate rating, so use the public US storefront listing
+async function fetchRating(appId: string): Promise<{ average: number | null; count: number }> {
+  const res = await fetch(`https://itunes.apple.com/lookup?id=${appId}&country=us`)
+  if (!res.ok) throw new Error(`Rating lookup ${res.status}`)
+  const { results } = await res.json<{ results: Array<{ averageUserRating?: number; userRatingCount?: number }> }>()
+  const app = results[0]
+  if (!app) throw new Error('Rating lookup found no app')
+  const count = app.userRatingCount ?? 0
+  const average = count > 0 ? Math.round((app.averageUserRating ?? 0) * 10) / 10 : null
+  return { average, count }
 }
 
 // ─── Reviews ─────────────────────────────────────────────────────────────────
 
-async function fetchReviews(env: Env): Promise<{ total: number; recent30d: number }> {
+async function fetchReviews(env: Env, appId: string): Promise<{ total: number; recent30d: number }> {
   const cutoff = new Date(Date.now() - 30 * 24 * 3600_000).toISOString()
-  const res = await ascGet(env, `/v1/apps/${env.ASC_APP_ID}/customerReviews?sort=-createdDate&limit=100&fields[customerReviews]=createdDate`)
-  if (!res.ok) return { total: 0, recent30d: 0 }
+  const res = await ascGet(env, `/v1/apps/${appId}/customerReviews?sort=-createdDate&limit=100&fields[customerReviews]=createdDate`)
+  if (!res.ok) throw new Error(`Reviews API ${res.status}`)
   const json = await res.json<{ data: Array<{ attributes: { createdDate: string } }>; meta?: { paging?: { total?: number } } }>()
   return {
     total: json.meta?.paging?.total ?? 0,
@@ -106,7 +142,7 @@ async function fetchReviews(env: Env): Promise<{ total: number; recent30d: numbe
 
 // ─── Sales report ────────────────────────────────────────────────────────────
 
-async function fetchSalesReport(env: Env, date: string): Promise<{ units: number; proceeds: number }> {
+async function fetchSalesReport(env: Env, date: string, rates: Record<string, number>, app: AscApp): Promise<{ units: number; proceeds: number }> {
   const params = new URLSearchParams({
     'filter[frequency]': 'DAILY',
     'filter[reportType]': 'SALES',
@@ -122,7 +158,8 @@ async function fetchSalesReport(env: Env, date: string): Promise<{ units: number
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => '')
     console.log(`[app-store] sales report ${date} status=${res.status}`, errText.slice(0, 200))
-    return { units: 0, proceeds: 0 }
+    if (res.status === 404) return { units: 0, proceeds: 0 }
+    throw new Error(`sales report ${date} ${res.status}`)
   }
 
   // Response is a raw gzip-compressed TSV file (content-type: application/a-gzip)
@@ -143,25 +180,32 @@ async function fetchSalesReport(env: Env, date: string): Promise<{ units: number
   const unitsIdx   = headers.indexOf('Units')
   const proceedsIdx = headers.indexOf('Developer Proceeds')
   const typeIdx    = headers.indexOf('Product Type Identifier')
+  const currencyIdx = headers.indexOf('Currency of Proceeds')
+  const appleIdIdx  = headers.indexOf('Apple Identifier')
+  const parentIdx   = headers.indexOf('Parent Identifier')
+  if (appleIdIdx < 0 || parentIdx < 0) throw new Error(`sales report ${date} is missing app columns`)
 
-  // Only count actual app downloads/installs — exclude renewals (IAC), in-app purchases (IA*), updates (F7)
-  const downloadTypes = new Set(['1', '1F', '1T', '7'])
+  // Downloads count app installs only; proceeds come from every row, including subscriptions
+  const downloadTypes = new Set(['1', '1F', '1T', 'F1'])
 
   let units = 0, proceeds = 0
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) continue
     const cols = lines[i].split('\t')
+    if (cols[appleIdIdx]?.trim() !== app.id && cols[parentIdx]?.trim() !== app.sku) continue
     const type = typeIdx >= 0 ? cols[typeIdx] : ''
-    if (type && !downloadTypes.has(type)) continue
-    if (unitsIdx >= 0) units += Number(cols[unitsIdx]) || 0
-    if (proceedsIdx >= 0) proceeds += Number(cols[proceedsIdx]) || 0
+    const rowUnits = Number(cols[unitsIdx]) || 0
+    if (!type || downloadTypes.has(type)) units += rowUnits
+    // Developer Proceeds is per unit; refunds have negative units
+    const perUnit = Math.abs(Number(cols[proceedsIdx]) || 0)
+    proceeds += toUsd(rowUnits * perUnit, cols[currencyIdx]?.trim(), rates)
   }
   return { units, proceeds: Math.round(proceeds * 100) / 100 }
 }
 
 // ─── Subscription summary ─────────────────────────────────────────────────────
 
-async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; trials: number; mrr: number; breakdown: SubscriptionBreakdown[] }> {
+async function fetchSubscriptionSummary(env: Env, rates: Record<string, number>, appId: string): Promise<{ active: number; trials: number; mrr: number; breakdown: SubscriptionBreakdown[] }> {
   const date = new Date(Date.now() - 86400_000).toISOString().slice(0, 10)
   const params = new URLSearchParams({
     'filter[frequency]': 'DAILY',
@@ -178,7 +222,7 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
   if (!res.ok || !res.body) {
     const errText = await res.text().catch(() => '')
     console.log(`[app-store] subscription summary status=${res.status}`, errText.slice(0, 400))
-    return { active: 0, trials: 0, mrr: 0, breakdown: [] }
+    throw new Error(`subscription summary ${res.status}`)
   }
 
   let text: string
@@ -186,7 +230,7 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
   catch { text = await res.text() }
 
   const lines = text.trim().split('\n')
-  if (lines.length < 2) return { active: 0, trials: 0, mrr: 0, breakdown: [] }
+  if (lines.length < 2) throw new Error('subscription summary empty')
 
   const hdrs = lines[0].split('\t')
   console.log('[app-store] subscription columns:', hdrs.join(', '))
@@ -195,6 +239,9 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
   const col = (name: string) => hdrs.indexOf(name)
   const proceedsIdx  = col('Developer Proceeds')
   const durationIdx  = col('Standard Subscription Duration')
+  const proceedsCurrencyIdx = col('Proceeds Currency')
+  const appIdIdx     = col('App Apple ID')
+  if (appIdIdx < 0) throw new Error('subscription summary is missing App Apple ID')
 
   // Paid active states
   const paidCols = [
@@ -234,6 +281,7 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
   for (let i = 1; i < lines.length; i++) {
     if (!lines[i].trim()) continue
     const cols = lines[i].split('\t')
+    if (cols[appIdIdx]?.trim() !== appId) continue
     const rowActive = paidCols.reduce((sum, idx) => sum + (Number(cols[idx]) || 0), 0)
     const rowTrials = trialCols.reduce((sum, idx) => sum + (Number(cols[idx]) || 0), 0)
     if (rowActive + rowTrials === 0) continue
@@ -259,7 +307,7 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
     }
 
     if (rowActive > 0 && proceedsIdx >= 0 && durationIdx >= 0) {
-      const proceeds = Number(cols[proceedsIdx]) || 0
+      const proceeds = toUsd(Number(cols[proceedsIdx]) || 0, cols[proceedsCurrencyIdx]?.trim(), rates)
       const months   = monthsFor[cols[durationIdx]] ?? 1
       mrr += (rowActive * proceeds) / months
     }
@@ -273,7 +321,7 @@ async function fetchSubscriptionSummary(env: Env): Promise<{ active: number; tri
 
 // ─── Refresh (called by cron) ─────────────────────────────────────────────────
 
-export async function refreshAppStoreData(env: Env): Promise<void> {
+export async function refreshAppStoreData(env: Env, appKey: AppKey = 'launchcraft'): Promise<void> {
   if (!env.ASC_KEY_ID || !env.ASC_ISSUER_ID || !env.ASC_PRIVATE_KEY || !env.ASC_VENDOR_NUMBER || !env.ASC_APP_ID) {
     console.log('[app-store] credentials not configured, skipping')
     return
@@ -286,56 +334,89 @@ export async function refreshAppStoreData(env: Env): Promise<void> {
     dates.push(dt.toISOString().slice(0, 10))
   }
 
-  // Fetch metadata and sales reports concurrently
-  const [rating, reviews, subscriptions, ...sales] = await Promise.all([
-    fetchRating(env).catch(e => { console.error('[app-store] rating:', e); return { average: null, count: 0 } }),
-    fetchReviews(env).catch(e => { console.error('[app-store] reviews:', e); return { total: 0, recent30d: 0 } }),
-    fetchSubscriptionSummary(env).catch(e => { console.error('[app-store] subscriptions:', e); return { active: 0, trials: 0, mrr: 0, breakdown: [] } }),
-    ...dates.map(d => fetchSalesReport(env, d).catch(() => ({ units: 0, proceeds: 0 }))),
+  // Fail the whole refresh without rates, so the last good cache is kept
+  const rates = await getUsdRates(env)
+
+  const app = await resolveApp(env, appKey)
+  const previous = await env.KV.get<AppStoreMetrics>(cacheKeyFor(appKey), 'json')
+  const failed = (label: string) => (e: unknown) => {
+    console.error(`[app-store] ${label} failed:`, e)
+    return null
+  }
+
+  // Fetch metadata and sales reports concurrently; null marks a failed request
+  const [rating, reviews, subscriptions, salesResults] = await Promise.all([
+    fetchRating(app.id).catch(failed('rating')),
+    fetchReviews(env, app.id).catch(failed('reviews')),
+    fetchSubscriptionSummary(env, rates, app.id).catch(failed('subscriptions')),
+    Promise.all(dates.map(d => fetchSalesReport(env, d, rates, app).catch(failed(`sales ${d}`)))),
   ])
 
-  // daily arrays are oldest-first (index 0 = 30 days ago, last index = yesterday)
-  const daily7dProceeds   = [...sales].slice(0, 7).reverse().map(r => r.proceeds)
-  const daily30dDownloads = [...sales].reverse().map(r => r.units)
+  // One missing day would understate the totals, so sales are all or nothing
+  const sales = salesResults.every(r => r !== null) ? salesResults as { units: number; proceeds: number }[] : null
 
   const sum = (arr: number[]) => arr.reduce((a, b) => a + b, 0)
+  const round = (v: number) => Math.round(v * 100) / 100
+
+  // daily arrays are oldest-first (last index = yesterday)
+  let proceeds = previous?.proceeds
+  let downloads = previous?.downloads
+  if (sales) {
+    const daily7d = sales.slice(0, 7).reverse().map(r => round(r.proceeds))
+    const daily30d = [...sales].reverse().map(r => r.units)
+    proceeds = { yesterday: round(sales[0].proceeds), last7d: round(sum(daily7d)), daily7d }
+    downloads = { yesterday: sales[0].units, last30d: sum(daily30d), daily30d }
+  }
+
+  const subs = subscriptions ?? previous?.subscriptions
+  if (!subs || !proceeds || !downloads) {
+    throw new Error('refresh incomplete and no previous figures to keep')
+  }
 
   const metrics: AppStoreMetrics = {
-    rating,
-    reviews,
-    subscriptions,
-    proceeds: {
-      yesterday: sales[0].proceeds,
-      last7d: Math.round(sum(daily7dProceeds) * 100) / 100,
-      daily7d: daily7dProceeds.map(v => Math.round(v * 100) / 100),
-    },
-    downloads: {
-      yesterday: sales[0].units,
-      last30d: sum(daily30dDownloads),
-      daily30d: daily30dDownloads,
-    },
+    rating: rating ?? previous?.rating ?? { average: null, count: 0 },
+    reviews: reviews ?? previous?.reviews ?? { total: 0, recent30d: 0 },
+    subscriptions: subs,
+    proceeds,
+    downloads,
     lastUpdated: Math.floor(Date.now() / 1000),
   }
 
-  await env.KV.put(CACHE_KEY, JSON.stringify(metrics), { expirationTtl: CACHE_TTL_S })
+  await env.KV.put(cacheKeyFor(appKey), JSON.stringify(metrics), { expirationTtl: CACHE_TTL_S })
   console.log('[app-store] refreshed, downloads 30d:', metrics.downloads.last30d, 'proceeds 7d:', metrics.proceeds.last7d)
+}
+
+// ─── Written reviews ─────────────────────────────────────────────────────────
+
+export async function handleAppStoreReviews(c: Context<{ Bindings: Env }>) {
+  const appKey = parseAppKey(c.req.query('app'))
+  if (!appKey) return c.json({ error: 'unknown app' }, 400)
+  const app = await resolveApp(c.env, appKey)
+  const res = await ascGet(c.env, `/v1/apps/${app.id}/customerReviews?sort=-createdDate&limit=200`)
+  if (!res.ok) return c.json({ error: `Reviews API ${res.status}` }, 502)
+  const json = await res.json<{ data: Array<{ id: string; attributes: {
+    rating: number; title?: string; body?: string; reviewerNickname?: string; createdDate: string; territory?: string
+  } }> }>()
+  return c.json({ reviews: json.data.map(r => ({ id: r.id, ...r.attributes })) })
 }
 
 // ─── HTTP handler ─────────────────────────────────────────────────────────────
 
 export async function handleAppStoreAnalytics(c: Context<{ Bindings: Env }>) {
+  const appKey = parseAppKey(c.req.query('app'))
+  if (!appKey) return c.json({ error: 'unknown app' }, 400)
   const force = c.req.query('force') === '1'
-  const cached = force ? null : await c.env.KV.get(CACHE_KEY)
+  const cached = force ? null : await c.env.KV.get(cacheKeyFor(appKey))
   if (!cached) {
-    await refreshAppStoreData(c.env)
-    const fresh = await c.env.KV.get(CACHE_KEY)
+    await refreshAppStoreData(c.env, appKey).catch(e => console.error('[app-store] refresh failed:', e))
+    const fresh = await c.env.KV.get(cacheKeyFor(appKey))
     if (!fresh) return c.json({ error: 'Failed to fetch App Store data' }, 502)
     return c.json(JSON.parse(fresh) as AppStoreMetrics)
   }
   // Serve cached data and refresh in the background if it is older than 1 hour
   const metrics = JSON.parse(cached) as AppStoreMetrics
   if (Date.now() / 1000 - metrics.lastUpdated > 3600) {
-    c.executionCtx.waitUntil(refreshAppStoreData(c.env))
+    c.executionCtx.waitUntil(refreshAppStoreData(c.env, appKey).catch(e => console.error('[app-store] refresh failed:', e)))
   }
   return c.json(metrics)
 }

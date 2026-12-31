@@ -20,7 +20,7 @@ import { handleProStatus } from './handlers/pro-status'
 import { handleGetFeedTemplates } from './handlers/feed-templates'
 import { handleAppStoreNotification, handleAdminApnsToken } from './handlers/appstore-notifications'
 import { handleAdminMetrics } from './handlers/admin-metrics'
-import { handleAppStoreAnalytics, refreshAppStoreData } from './handlers/app-store-analytics'
+import { handleAppStoreAnalytics, handleAppStoreReviews, refreshAppStoreData } from './handlers/app-store-analytics'
 import { backfillStep, incrementalSync, handleLaunchIndexStatus, handleLaunchIndexControl } from './handlers/launch-index'
 import { handleGetWhatsNew, handleGetWhatsNewVersions, handleListVersions, handleCreateVersion, handleDeleteVersion, handleListItems, handleCreateItem, handleUpdateItem, handleDeleteItem, handleReorderItems } from './handlers/whats-new'
 
@@ -126,6 +126,7 @@ app.use('/admin/*', async (c, next) => {
 })
 app.get('/admin/metrics', handleAdminMetrics)
 app.get('/admin/app-store', handleAppStoreAnalytics)
+app.get('/admin/app-store/reviews', handleAppStoreReviews)
 app.put('/admin/apns-token', handleAdminApnsToken)
 app.get('/admin/launch-index', handleLaunchIndexStatus)
 app.post('/admin/launch-index', handleLaunchIndexControl)
@@ -190,6 +191,10 @@ export default {
     // ─── Every hour, offset to minute :05 ────────────────────────────────────
     if (now % 3600 >= 300 && now % 3600 < 360) {
       ctx.waitUntil(refreshAppStoreData(env).catch(err => console.error('[app-store] refresh failed:', err)))
+    }
+    // Minute :07 — separate invocation to stay under the subrequest limit
+    if (now % 3600 >= 420 && now % 3600 < 480) {
+      ctx.waitUntil(refreshAppStoreData(env, 'mojimask').catch(err => console.error('[app-store] mojimask refresh failed:', err)))
     }
 
     // Search index backfill + incremental sync. Odd minutes that don't coincide with the
