@@ -152,3 +152,117 @@ export async function handleSearch(c: Context<{ Bindings: Env }>) {
     })),
   })
 }
+
+
+// GET /search/years
+//
+// The span of years the index covers, for the app's "Browse by Year" pages:
+//   { minYear: 1957, maxYear: 2027 }
+// minYear is the year of the oldest launch indexed so far, so it keeps moving back while the
+// one-off backfill (launch-index.ts) is still running. Both are null if the index is empty.
+export async function handleSearchYears(c: Context<{ Bindings: Env }>) {
+  const row = await c.env.DB.prepare(
+    `SELECT MIN(t0) AS minT, MAX(t0) AS maxT FROM launch_index WHERE t0 IS NOT NULL AND t0 >= ?`
+  ).bind(Date.UTC(1950, 0, 1) / 1000).first<{ minT: number | null; maxT: number | null }>()
+  const year = (t: number | null | undefined) => (t == null ? null : new Date(t * 1000).getUTCFullYear())
+  return c.json({ minYear: year(row?.minT), maxYear: year(row?.maxT) })
+}
+
+
+// GET /search/year-stats?year=2026&limit=5
+//
+// Launch counts per provider for one calendar year (UTC, default: the current year), busiest
+// providers first — the data behind the Search tab's bar chart:
+//   { year, providers: [ { providerId, provider, abbrev, total, success, failure } ] }
+// total counts every launch in the year, including ones still scheduled; success is status 3;
+// failure is status 4 (failure) or 7 (partial failure).
+export async function handleSearchYearStats(c: Context<{ Bindings: Env }>) {
+  const requested = Number.parseInt(c.req.query('year') ?? '', 10)
+  const year = Number.isFinite(requested) && requested >= 1950 && requested <= 2100
+    ? requested
+    : new Date().getUTCFullYear()
+  const limit = clampInt(c.req.query('limit'), 5, 1, 20)
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT provider_id AS providerId,
+            MAX(provider) AS provider,
+            MAX(provider_abbrev) AS abbrev,
+            COUNT(*) AS total,
+            SUM(CASE WHEN status_id = 3 THEN 1 ELSE 0 END) AS success,
+            SUM(CASE WHEN status_id IN (4, 7) THEN 1 ELSE 0 END) AS failure
+       FROM launch_index
+      WHERE t0 >= ? AND t0 < ? AND provider_id IS NOT NULL
+      GROUP BY provider_id
+      ORDER BY total DESC, provider ASC
+      LIMIT ?`
+  ).bind(Date.UTC(year, 0, 1) / 1000, Date.UTC(year + 1, 0, 1) / 1000, limit).all()
+
+  return c.json({ year, providers: results })
+}
+
+
+// GET /search/stats?year=2025   (omit year, or year=all, for every year)
+//
+// Aggregates over `launch_index` for the app's Statistics screen:
+//   { year, totals, timeline, providers, rockets, countries, missionTypes, orbits, locations }
+// timeline is per month (period 1–12) for a single year and per calendar year for "all".
+// Grouped lists are busiest first; success = status 3, failure = status 4 or 7,
+// scheduled = Go / TBD / Hold / TBC. All dates are UTC.
+export async function handleSearchStats(c: Context<{ Bindings: Env }>) {
+  const requested = Number.parseInt(c.req.query('year') ?? '', 10)
+  const year = Number.isFinite(requested) && requested >= 1950 && requested <= 2100 ? requested : null
+
+  const from = (year === null ? Date.UTC(1950, 0, 1) : Date.UTC(year, 0, 1)) / 1000
+  const to = (year === null ? Date.UTC(2101, 0, 1) : Date.UTC(year + 1, 0, 1)) / 1000
+  const where = 't0 IS NOT NULL AND t0 >= ? AND t0 < ?'
+
+  const counts = `COUNT(*) AS total,
+            SUM(CASE WHEN status_id = 3 THEN 1 ELSE 0 END) AS success,
+            SUM(CASE WHEN status_id IN (4, 7) THEN 1 ELSE 0 END) AS failure`
+
+  const grouped = (column: string, abbrev: string | null, limit: number, idColumn: string | null = null) =>
+    c.env.DB.prepare(
+      `SELECT ${column} AS label, ${abbrev ? `MAX(${abbrev})` : 'NULL'} AS abbrev,
+              ${idColumn ? `MAX(${idColumn})` : 'NULL'} AS providerId, ${counts}
+         FROM launch_index
+        WHERE ${where} AND ${column} IS NOT NULL AND ${column} != ''
+        GROUP BY ${column}
+        ORDER BY total DESC, label ASC
+        LIMIT ${limit}`
+    ).bind(from, to)
+
+  const period = year === null ? "CAST(strftime('%Y', t0, 'unixepoch') AS INTEGER)" : "CAST(strftime('%m', t0, 'unixepoch') AS INTEGER)"
+
+  const [totals, timeline, providers, rockets, countries, missionTypes, orbits, locations] = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `SELECT ${counts},
+              SUM(CASE WHEN status_id IN (1, 2, 5, 8) THEN 1 ELSE 0 END) AS scheduled,
+              COUNT(DISTINCT provider_id) AS providers,
+              COUNT(DISTINCT country) AS countries
+         FROM launch_index WHERE ${where}`
+    ).bind(from, to),
+    c.env.DB.prepare(
+      `SELECT ${period} AS period, ${counts}
+         FROM launch_index WHERE ${where}
+        GROUP BY period ORDER BY period`
+    ).bind(from, to),
+    grouped('provider', 'provider_abbrev', 8, 'provider_id'),
+    grouped('rocket', null, 8),
+    grouped('country', null, 8),
+    grouped('mission_type', null, 8),
+    grouped('orbit', null, 8),
+    grouped('location', null, 8),
+  ])
+
+  return c.json({
+    year,
+    totals: totals.results[0],
+    timeline: timeline.results,
+    providers: providers.results,
+    rockets: rockets.results,
+    countries: countries.results,
+    missionTypes: missionTypes.results,
+    orbits: orbits.results,
+    locations: locations.results,
+  })
+}
