@@ -1,7 +1,7 @@
 import { Context } from 'hono'
 import { Env } from '../index'
 
-// GET /search?q=&scope=all|upcoming|past&limit=&offset=&providerId=&rocketId=&year=
+// GET /search?q=&scope=all|upcoming|past&limit=&offset=&providerId=&rocketId=&year=&outcome=
 //
 // Searches `launch_index` (every LL2 launch, past and upcoming — see launch-index.ts).
 // Reads only from D1, so it never spends LL2 API budget.
@@ -14,6 +14,7 @@ import { Env } from '../index'
 //   offset     for paging
 //   providerId LL2 agency id        rocketId  LL2 launcher configuration id
 //   year       calendar year (UTC) of the NET
+//   outcome    failure: only failures and partial failures
 //
 // Response: { total, limit, offset, results: [ { id, name, ... } ] }
 // `id` is the LL2 launch UUID, the same id the app uses to open launch detail.
@@ -91,6 +92,7 @@ export async function handleSearch(c: Context<{ Bindings: Env }>) {
   if (match) { where.push('launch_index_fts MATCH ?'); binds.push(match) }
   if (scope === 'upcoming') where.push(`li.status_id IN (${UPCOMING_STATUSES.join(',')})`)
   if (scope === 'past') where.push(`li.status_id IN (${PAST_STATUSES.join(',')})`)
+  if (c.req.query('outcome') === 'failure') where.push('li.status_id IN (4, 7)')
 
   const providerId = Number.parseInt(c.req.query('providerId') ?? '', 10)
   if (Number.isFinite(providerId)) { where.push('li.provider_id = ?'); binds.push(providerId) }
@@ -117,7 +119,7 @@ export async function handleSearch(c: Context<{ Bindings: Env }>) {
   } else if (scope === 'upcoming') {
     orderSQL = 'ORDER BY (li.t0 IS NULL), li.t0 ASC'
   } else {
-    orderSQL = 'ORDER BY (li.t0 IS NULL), li.t0 DESC'
+    orderSQL = 'ORDER BY (li.t0 IS NULL), li.t0 DESC, li.id'
   }
 
   const [countRow, page] = await Promise.all([
