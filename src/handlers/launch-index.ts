@@ -15,7 +15,7 @@ import { Context } from 'hono'
 import { Env } from '../index'
 import { mapT0 } from '../ll2'
 
-const LL2_BASE = 'https://ll.thespacedevs.com/2.3.0'
+export const LL2_BASE = 'https://ll.thespacedevs.com/2.3.0'
 const PAGE_SIZE = 100
 const MAX_CALLS_PER_HOUR = 40       // ~8% of the 500/hour key budget
 const INCREMENTAL_INTERVAL_S = 1800 // 30 min between incremental syncs
@@ -147,14 +147,14 @@ async function upsertRows(env: Env, rows: IndexRow[]): Promise<void> {
 
 // ─── State helpers ───────────────────────────────────────────────────────────
 
-async function getState(env: Env): Promise<Record<string, string>> {
+export async function getState(env: Env): Promise<Record<string, string>> {
   const { results } = await env.DB.prepare('SELECT key, value FROM launch_index_state').all<{ key: string; value: string | null }>()
   const out: Record<string, string> = {}
   for (const r of results) if (r.value != null) out[r.key] = r.value
   return out
 }
 
-async function setState(env: Env, values: Record<string, string | number | null>): Promise<void> {
+export async function setState(env: Env, values: Record<string, string | number | null>): Promise<void> {
   const stmts = Object.entries(values).map(([k, v]) =>
     env.DB.prepare(
       `INSERT INTO launch_index_state (key, value, updated_at) VALUES (?, ?, unixepoch())
@@ -165,7 +165,7 @@ async function setState(env: Env, values: Record<string, string | number | null>
 }
 
 /** Counts one LL2 call against the hourly cap. Returns false if the cap is reached. */
-function takeBudget(state: Record<string, string>, now: number): { ok: boolean; updates: Record<string, number> } {
+export function takeBudget(state: Record<string, string>, now: number): { ok: boolean; updates: Record<string, number> } {
   let windowStart = Number(state.window_start ?? 0)
   let count = Number(state.window_count ?? 0)
   if (now - windowStart >= 3600) { windowStart = now; count = 0 }
@@ -183,7 +183,7 @@ async function fetchPage(env: Env, query: string): Promise<{ status: number; ret
   return { status: res.status, retryAfter, data: await res.json() }
 }
 
-async function recordFailure(env: Env, state: Record<string, string>, now: number, status: number, retryAfter: number | null) {
+export async function recordFailure(env: Env, state: Record<string, string>, now: number, status: number, retryAfter: number | null) {
   const failures = Number(state.failures ?? 0) + 1
   const backoff = Math.min(BACKOFF_MAX_S, Math.max(retryAfter ?? 0, BACKOFF_BASE_S * 2 ** (failures - 1)))
   console.error(`[launch-index] LL2 returned ${status}; backing off ${backoff}s (failure #${failures})`)

@@ -156,6 +156,45 @@ export async function handleSearch(c: Context<{ Bindings: Env }>) {
 }
 
 
+// GET /search/entities?type=provider&q=&limit=&offset=
+//
+// Providers from provider_index (every LL2 agency) whose name, abbreviation or country matches
+// every word of q (as a word prefix). Those with the most indexed launches come first.
+//   { total, limit, offset, results: [ { id, name, country, logoUrl } ] }
+// `id` is the LL2 agency id, usable as providerId on GET /search.
+export async function handleSearchEntities(c: Context<{ Bindings: Env }>) {
+  if (c.req.query('type') !== 'provider') return c.json({ error: 'type must be provider' }, 400)
+  const limit = clampInt(c.req.query('limit'), DEFAULT_LIMIT, 1, MAX_LIMIT)
+  const offset = clampInt(c.req.query('offset'), 0, 0, 100_000)
+
+  const q = (c.req.query('q') ?? '').slice(0, MAX_QUERY_LENGTH)
+  // Letters and numbers only, so a term can't contain LIKE wildcards.
+  const terms = (q.match(/[\p{L}\p{N}]+/gu) ?? []).slice(0, MAX_TERMS)
+  if (q.trim() && terms.length === 0) return c.json({ total: 0, limit, offset, results: [] })
+
+  const haystack = "' ' || p.name || ' ' || COALESCE(p.abbrev, '') || ' ' || COALESCE(p.country, '') || ' ' || COALESCE(p.administrator, '')"
+  const whereSQL = terms.length ? `WHERE ${terms.map(() => `(${haystack}) LIKE ?`).join(' AND ')}` : ''
+  const binds = terms.map(term => `% ${term}%`)
+
+  const [countRow, page] = await Promise.all([
+    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM provider_index p ${whereSQL}`)
+      .bind(...binds).first<{ n: number }>(),
+    c.env.DB.prepare(
+      `SELECT p.id, p.name, p.country, p.administrator, COALESCE(p.social_logo_url, p.logo_url) AS logoUrl
+         FROM provider_index p
+         LEFT JOIN (SELECT provider_id, COUNT(*) AS launches FROM launch_index GROUP BY provider_id) l
+           ON l.provider_id = p.id
+        ${whereSQL}
+        ORDER BY COALESCE(l.launches, 0) DESC, p.name ASC
+        LIMIT ? OFFSET ?`
+    ).bind(...binds, limit, offset)
+      .all<{ id: number; name: string; country: string | null; administrator: string | null; logoUrl: string | null }>(),
+  ])
+
+  return c.json({ total: countRow?.n ?? 0, limit, offset, results: page.results })
+}
+
+
 // GET /search/years
 //
 // The span of years the index covers, for the app's "Browse by Year" pages:
